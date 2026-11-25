@@ -1,3 +1,5 @@
+use std::ops::RangeInclusive;
+
 use crossterm::style::{Attribute, Color};
 use unicode_width::UnicodeWidthChar;
 
@@ -7,42 +9,289 @@ const fn rgb(r: u8, g: u8, b: u8) -> Color {
     Color::Rgb { r, g, b }
 }
 
-// 配色パレット。Catppuccin Mocha を基にしたパステル調で、ダーク背景の
-// RGB カラー対応端末を前提にする。ANSI 16 色は端末テーマによって
-// 色味が大きくぶれるため使わない。
-//
-// pub なものは chrome (ステータス行・ヘルプパネル) が状態に応じて色を
-// 選ぶために使う。本文側は下の TextStyle コンストラクタ経由で参照する。
-pub(crate) const GOLD: Color = rgb(0xFF, 0xC6, 0x6D); // 見出し (h1-h3)・強調・図の箱
-const LAVENDER: Color = rgb(0xB4, 0xBE, 0xFE); // リストマーカー・図の箱
-const TEAL: Color = rgb(0x94, 0xE2, 0xD5); // 引用・図の棒と箱
-pub(crate) const GREEN: Color = rgb(0xA6, 0xE3, 0xA1); // コード・図の箱・TIP の alert
-const BLUE: Color = rgb(0x89, 0xB4, 0xFA); // リンク・図の線・NOTE の alert
-pub(crate) const MAUVE: Color = rgb(0xCB, 0xA6, 0xF7); // テーブルヘッダ・図の矢じり・IMPORTANT の alert
-pub(crate) const ROSE: Color = rgb(0xF3, 0x8B, 0xA8); // エラー・図の箱・CAUTION の alert
-const PINK: Color = rgb(0xF5, 0xC2, 0xE7); // 図の箱
-const SKY: Color = rgb(0x89, 0xDC, 0xEB); // 図の箱
-pub(crate) const GREY: Color = rgb(0x6C, 0x70, 0x86); // 記法マーカー・罫線
-const DARK_GREY: Color = rgb(0x58, 0x5B, 0x70); // テーブル罫線・図の棒の空き
+// 塗りに載せる文字。塗りの明るさだけで選ぶので、スキームによらない。
+const INK_DARK: Color = rgb(0x1E, 0x1E, 0x2E);
+const INK_LIGHT: Color = rgb(0xEF, 0xF1, 0xF5);
 
-// 検索ハイライトの地色。本文の前景色に使っていない色相を選び、塗った範囲を
-// 本文のどの要素とも読み違えないようにする。例外として YELLOW は警告の alert の
-// 棒と種類名にも使うが、前景色だけで地は塗らないので、面で塗った検索マッチとは
-// 形で見分けられる。
-const YELLOW: Color = rgb(0xF9, 0xE2, 0xAF); // 検索マッチ・WARNING の alert
-const PEACH: Color = rgb(0xFA, 0xB3, 0x87); // n/N でいま指しているマッチ
-const BASE: Color = rgb(0x1E, 0x1E, 0x2E); // 明るい地に載せる文字
+/// 端末の地色に合わせて選ぶ配色。RGB カラー対応端末を前提にする。ANSI 16 色は
+/// 端末テーマによって色味が大きくぶれるため使わない。端末の地色そのものは
+/// 塗り替えない。
+///
+/// pub なフィールドは chrome (ステータス行・ヘルプパネル) が状態に応じて色を
+/// 選ぶために使う。本文側は下のスタイルを返すメソッド経由で参照する。
+#[derive(Debug)]
+pub(crate) struct Scheme {
+    pub(crate) gold: Color,  // 見出し (h1-h3)・強調・図の箱
+    lavender: Color,         // リストマーカー・図の箱
+    teal: Color,             // 引用・図の棒と箱
+    pub(crate) green: Color, // コード・図の箱・TIP の alert
+    blue: Color,             // リンク・図の線・NOTE の alert
+    pub(crate) mauve: Color, // テーブルヘッダ・図の矢じり・IMPORTANT の alert
+    pub(crate) rose: Color,  // エラー・図の箱・CAUTION の alert
+    pink: Color,             // 図の箱
+    sky: Color,              // 図の箱
+    yellow: Color,           // WARNING の alert
+    pub(crate) grey: Color,  // 記法マーカー・罫線
+    faint_grey: Color,       // テーブル罫線・図の棒の空き
 
-pub(crate) const TEXT: Color = rgb(0xCD, 0xD6, 0xF4); // chrome の主テキスト
-pub(crate) const SUBTEXT: Color = rgb(0xA6, 0xAD, 0xC8); // chrome の副次テキスト
+    // 検索ハイライトの地色。本文の前景色に使っていない色相を選び、塗った範囲を
+    // 本文のどの要素とも読み違えないようにする。ダーク用の search_match は
+    // yellow と同じ値だが、yellow は前景色だけで地を塗らないので、面で塗った
+    // 検索マッチとは形で見分けられる。
+    search_match: Color,
+    search_current: Color, // n/N でいま指しているマッチ
 
-// ステータス行の地色。既定は本文の地に近い surface0 で、検索入力中と
-// 読み込み失敗中だけ色相を振る。バーの色そのものが状態を示すので、
-// 文字を読む前にどのモードにいるかが分かる。どれも TEXT / SUBTEXT と
-// アクセント色が乗る前提で、同じ程度の暗さにそろえてある。
-pub(crate) const STATUS_BG: Color = rgb(0x31, 0x32, 0x44);
-pub(crate) const STATUS_BG_SEARCH: Color = rgb(0x2B, 0x3A, 0x54);
-pub(crate) const STATUS_BG_ERROR: Color = rgb(0x4B, 0x27, 0x33);
+    pub(crate) text: Color,    // chrome の主テキスト
+    pub(crate) subtext: Color, // chrome の副次テキスト
+
+    // ステータス行の地色。既定は本文の地に近い色で、検索入力中と読み込み
+    // 失敗中だけ色相を振る。バーの色そのものが状態を示すので、文字を読む前に
+    // どのモードにいるかが分かる。どれも text / subtext とアクセント色が乗る
+    // 前提で、同じ程度の明るさにそろえてある。
+    pub(crate) status_bg: Color,
+    pub(crate) status_bg_search: Color,
+    pub(crate) status_bg_error: Color,
+
+    pub(crate) diff_new: DiffPalette,
+    pub(crate) diff_old: DiffPalette,
+
+    /// コードブロックに使う syntect のテーマ名。
+    pub(crate) syntax_theme: &'static str,
+
+    /// Mermaid の書き手が指定した線と文字の色を、そのまま使う輝度 (WCAG 2 の
+    /// 相対輝度) の範囲。この配色が前提にする地色とのコントラスト比がおよそ
+    /// 2:1 を下回る色は地に溶けて消えるので、範囲から外してある。
+    pub(crate) visible_luminance: RangeInclusive<f32>,
+}
+
+/// diff 層の背景色。`line_bg` は変更行全体へうっすら、`emphasis_bg` は行内の
+/// 変更 range だけ濃く敷く。`filler_bg` は相手層にだけ行がある位置の空行で、
+/// 相手層側の色相を地色へ寄せたもの (新層では削除位置 = 赤系、旧層では追加
+/// 位置 = 緑系) にして、そこで行が増減したことを示す。
+#[derive(Debug)]
+pub(crate) struct DiffPalette {
+    pub(crate) line_bg: Color,
+    pub(crate) emphasis_bg: Color,
+    pub(crate) filler_bg: Color,
+}
+
+impl Scheme {
+    /// ダーク背景用。Catppuccin Mocha を基にしたパステル調。
+    pub(crate) const DARK: Self = Self {
+        gold: rgb(0xFF, 0xC6, 0x6D),
+        lavender: rgb(0xB4, 0xBE, 0xFE),
+        teal: rgb(0x94, 0xE2, 0xD5),
+        green: rgb(0xA6, 0xE3, 0xA1),
+        blue: rgb(0x89, 0xB4, 0xFA),
+        mauve: rgb(0xCB, 0xA6, 0xF7),
+        rose: rgb(0xF3, 0x8B, 0xA8),
+        pink: rgb(0xF5, 0xC2, 0xE7),
+        sky: rgb(0x89, 0xDC, 0xEB),
+        yellow: rgb(0xF9, 0xE2, 0xAF),
+        grey: rgb(0x6C, 0x70, 0x86),
+        faint_grey: rgb(0x58, 0x5B, 0x70),
+        search_match: rgb(0xF9, 0xE2, 0xAF),
+        search_current: rgb(0xFA, 0xB3, 0x87),
+        text: rgb(0xCD, 0xD6, 0xF4),
+        subtext: rgb(0xA6, 0xAD, 0xC8),
+        status_bg: rgb(0x31, 0x32, 0x44),
+        status_bg_search: rgb(0x2B, 0x3A, 0x54),
+        status_bg_error: rgb(0x4B, 0x27, 0x33),
+        diff_new: DiffPalette {
+            line_bg: rgb(18, 52, 26),
+            emphasis_bg: rgb(34, 98, 48),
+            filler_bg: rgb(44, 22, 22),
+        },
+        diff_old: DiffPalette {
+            line_bg: rgb(62, 26, 26),
+            emphasis_bg: rgb(116, 44, 44),
+            filler_bg: rgb(22, 42, 26),
+        },
+        syntax_theme: "base16-ocean.dark",
+        // 地色 #1E1E2E を前提にした下限。
+        visible_luminance: 0.08..=1.0,
+    };
+
+    /// ライト背景用。DARK と同じ色相を、明るい地で読める濃さまで落としてある。
+    /// 文字に使う色は、白地とのコントラスト比が 5.5:1 以上になる。
+    pub(crate) const LIGHT: Self = Self {
+        gold: rgb(0x9A, 0x52, 0x00),
+        lavender: rgb(0x4F, 0x58, 0xCF),
+        teal: rgb(0x0B, 0x70, 0x75),
+        green: rgb(0x2A, 0x72, 0x19),
+        blue: rgb(0x1E, 0x5F, 0xD9),
+        mauve: rgb(0x7B, 0x2F, 0xD9),
+        rose: rgb(0xC4, 0x10, 0x3A),
+        pink: rgb(0xB0, 0x2F, 0x90),
+        sky: rgb(0x07, 0x6D, 0x9A),
+        yellow: rgb(0x7D, 0x63, 0x00),
+        grey: rgb(0x8C, 0x8F, 0xA1),
+        faint_grey: rgb(0xAC, 0xB0, 0xBE),
+        search_match: rgb(0xFF, 0xD8, 0x66),
+        search_current: rgb(0xFF, 0xA6, 0x57),
+        text: rgb(0x4C, 0x4F, 0x69),
+        subtext: rgb(0x5C, 0x5F, 0x77),
+        status_bg: rgb(0xDC, 0xE0, 0xE8),
+        status_bg_search: rgb(0xCF, 0xDD, 0xF7),
+        status_bg_error: rgb(0xF7, 0xD4, 0xDA),
+        diff_new: DiffPalette {
+            line_bg: rgb(0xDF, 0xF3, 0xE0),
+            emphasis_bg: rgb(0xBD, 0xEB, 0xC5),
+            filler_bg: rgb(0xF5, 0xE9, 0xE9),
+        },
+        diff_old: DiffPalette {
+            line_bg: rgb(0xFB, 0xE3, 0xE3),
+            emphasis_bg: rgb(0xF7, 0xC6, 0xC6),
+            filler_bg: rgb(0xE8, 0xF3, 0xE9),
+        },
+        syntax_theme: "InspiredGitHub",
+        // 白地を前提にした上限。
+        visible_luminance: 0.0..=0.45,
+    };
+
+    pub(crate) fn marker(&self) -> TextStyle {
+        colored(self.grey)
+    }
+
+    /// 見出しスタイル。gold なのは h1-h3 だけで、h4 はデフォルト色 bold、
+    /// h5-h6 はデフォルト色 dim。「色付きの見出しは h3 まで」という段差で、
+    /// bold の有無より確実に深さを見分けられるようにする。h1/h2/h3 の間の
+    /// 区別は罫線の長さと余白が担う (renderer 側)。
+    pub(crate) fn heading(&self, level: usize) -> TextStyle {
+        TextStyle {
+            fg: (level <= 3).then_some(self.gold),
+            bold: level <= 4,
+            dim: level >= 5,
+            ..TextStyle::default()
+        }
+    }
+
+    /// インライン強調 (`**text**`)。見出しと同じ gold bold にそろえて、
+    /// 画面内の強調色を増やさない。
+    pub(crate) fn strong(&self) -> TextStyle {
+        colored_bold(self.gold)
+    }
+
+    pub(crate) fn quote(&self) -> TextStyle {
+        colored(self.teal)
+    }
+
+    pub(crate) fn code(&self) -> TextStyle {
+        colored(self.green)
+    }
+
+    pub(crate) fn link(&self) -> TextStyle {
+        TextStyle {
+            fg: Some(self.blue),
+            underlined: true,
+            ..TextStyle::default()
+        }
+    }
+
+    pub(crate) fn list_marker(&self) -> TextStyle {
+        colored(self.lavender)
+    }
+
+    pub(crate) fn table_border(&self) -> TextStyle {
+        colored(self.faint_grey)
+    }
+
+    pub(crate) fn table_header(&self) -> TextStyle {
+        colored_bold(self.mauve)
+    }
+
+    /// GitHub の alert の左端に引く棒。色相は GitHub の alert にそろえる。
+    /// 地は塗らない。diff 表示の `line_with_bg` は自前の地を持つ span の
+    /// 前景色を捨てるので、塗ると変更行で本文の色が消える。
+    pub(crate) fn alert_bar(&self, kind: AlertKind) -> TextStyle {
+        colored(self.alert_color(kind))
+    }
+
+    pub(crate) fn alert_title(&self, kind: AlertKind) -> TextStyle {
+        colored_bold(self.alert_color(kind))
+    }
+
+    fn alert_color(&self, kind: AlertKind) -> Color {
+        match kind {
+            AlertKind::Note => self.blue,
+            AlertKind::Tip => self.green,
+            AlertKind::Important => self.mauve,
+            AlertKind::Warning => self.yellow,
+            AlertKind::Caution => self.rose,
+        }
+    }
+
+    pub(crate) fn diagram_line(&self) -> TextStyle {
+        colored(self.blue)
+    }
+
+    pub(crate) fn diagram_bar(&self) -> TextStyle {
+        colored(self.teal)
+    }
+
+    pub(crate) fn diagram_bar_track(&self) -> TextStyle {
+        colored(self.faint_grey)
+    }
+
+    /// 図の箱に `index` 番目に割り当てる色。色の数を超えたら先頭の色に戻る。
+    pub(crate) fn diagram_box(&self, index: usize) -> TextStyle {
+        // 本文の色も使い回すが、図の線 (blue) と矢じり (mauve) の色は除き、
+        // 続けて割り当たる箱どうしの色相が離れる順に並べる。
+        let colors = [
+            self.green,
+            self.pink,
+            self.gold,
+            self.sky,
+            self.rose,
+            self.lavender,
+            self.teal,
+        ];
+        colored(colors[index % colors.len()])
+    }
+
+    pub(crate) fn diagram_arrow(&self) -> TextStyle {
+        colored(self.mauve)
+    }
+
+    pub(crate) fn error(&self) -> TextStyle {
+        colored_bold(self.rose)
+    }
+
+    /// 検索マッチ。地を明るく塗って本文から切り離す。前景を INK_DARK に固定
+    /// するのは、元の span の色 (見出しの gold、コードの green) を残すと塗った
+    /// 地とのコントラストが足りず、塗った範囲ほど読みにくくなるため。
+    pub(crate) fn search(&self) -> TextStyle {
+        TextStyle {
+            fg: Some(INK_DARK),
+            bg: Some(self.search_match),
+            bold: true,
+            ..TextStyle::default()
+        }
+    }
+
+    /// `n`/`N` でいま指しているマッチ。他のマッチと同じ形のまま色相だけ変え、
+    /// 画面に複数のマッチが出ていてもどれを指しているかが分かるようにする。
+    pub(crate) fn search_current(&self) -> TextStyle {
+        TextStyle {
+            bg: Some(self.search_current),
+            ..self.search()
+        }
+    }
+}
+
+fn colored(fg: Color) -> TextStyle {
+    TextStyle {
+        fg: Some(fg),
+        ..TextStyle::default()
+    }
+}
+
+fn colored_bold(fg: Color) -> TextStyle {
+    TextStyle {
+        bold: true,
+        ..colored(fg)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct TextStyle {
@@ -59,199 +308,36 @@ impl TextStyle {
         Self::default()
     }
 
-    pub(crate) fn marker() -> Self {
-        Self {
-            fg: Some(GREY),
-            ..Self::default()
-        }
-    }
-
-    /// 見出しスタイル。gold なのは h1-h3 だけで、h4 はデフォルト色 bold、
-    /// h5-h6 はデフォルト色 dim。「色付きの見出しは h3 まで」という段差で、
-    /// bold の有無より確実に深さを見分けられるようにする。h1/h2/h3 の間の
-    /// 区別は罫線の長さと余白が担う (renderer 側)。
-    pub(crate) fn heading(level: usize) -> Self {
-        Self {
-            fg: (level <= 3).then_some(GOLD),
-            bold: level <= 4,
-            dim: level >= 5,
-            ..Self::default()
-        }
-    }
-
-    /// インライン強調 (`**text**`)。見出しと同じ gold bold にそろえて、
-    /// 画面内の強調色を増やさない。
-    pub(crate) fn strong() -> Self {
-        Self {
-            fg: Some(GOLD),
-            bold: true,
-            ..Self::default()
-        }
-    }
-
-    pub(crate) fn quote() -> Self {
-        Self {
-            fg: Some(TEAL),
-            ..Self::default()
-        }
-    }
-
-    pub(crate) fn code() -> Self {
-        Self {
-            fg: Some(GREEN),
-            ..Self::default()
-        }
-    }
-
-    pub(crate) fn link() -> Self {
-        Self {
-            fg: Some(BLUE),
-            underlined: true,
-            ..Self::default()
-        }
-    }
-
-    pub(crate) fn list_marker() -> Self {
-        Self {
-            fg: Some(LAVENDER),
-            ..Self::default()
-        }
-    }
-
-    pub(crate) fn table_border() -> Self {
-        Self {
-            fg: Some(DARK_GREY),
-            ..Self::default()
-        }
-    }
-
-    pub(crate) fn table_header() -> Self {
-        Self {
-            fg: Some(MAUVE),
-            bold: true,
-            ..Self::default()
-        }
-    }
-
-    /// GitHub の alert の左端に引く棒。色相は GitHub の alert にそろえる。
-    /// 地は塗らない。diff 表示の `line_with_bg` は自前の地を持つ span の
-    /// 前景色を捨てるので、塗ると変更行で本文の色が消える。
-    pub(crate) fn alert_bar(kind: AlertKind) -> Self {
-        let color = match kind {
-            AlertKind::Note => BLUE,
-            AlertKind::Tip => GREEN,
-            AlertKind::Important => MAUVE,
-            AlertKind::Warning => YELLOW,
-            AlertKind::Caution => ROSE,
-        };
-        Self {
-            fg: Some(color),
-            ..Self::default()
-        }
-    }
-
-    pub(crate) fn alert_title(kind: AlertKind) -> Self {
-        Self {
-            bold: true,
-            ..Self::alert_bar(kind)
-        }
-    }
-
-    pub(crate) fn diagram_line() -> Self {
-        Self {
-            fg: Some(BLUE),
-            ..Self::default()
-        }
-    }
-
-    pub(crate) fn diagram_bar() -> Self {
-        Self {
-            fg: Some(TEAL),
-            ..Self::default()
-        }
-    }
-
-    pub(crate) fn diagram_bar_track() -> Self {
-        Self {
-            fg: Some(DARK_GREY),
-            ..Self::default()
-        }
-    }
-
-    /// 図の箱に `index` 番目に割り当てる色。色の数を超えたら先頭の色に戻る。
-    pub(crate) fn diagram_box(index: usize) -> Self {
-        // 本文の色も使い回すが、図の線 (BLUE) と矢じり (MAUVE) の色は除き、
-        // 続けて割り当たる箱どうしの色相が離れる順に並べる。
-        const COLORS: [Color; 7] = [GREEN, PINK, GOLD, SKY, ROSE, LAVENDER, TEAL];
-        Self {
-            fg: Some(COLORS[index % COLORS.len()]),
-            ..Self::default()
-        }
-    }
-
-    pub(crate) fn diagram_arrow() -> Self {
-        Self {
-            fg: Some(MAUVE),
-            ..Self::default()
-        }
-    }
-
     /// Mermaid の明るい fill に載せるラベル。書き手が文字色を指定していない
     /// 場合に使う。
     pub(crate) fn on_light_fill(fill: Color) -> Self {
         Self {
-            fg: Some(BASE),
+            fg: Some(INK_DARK),
             bg: Some(fill),
             ..Self::default()
         }
     }
 
-    pub(crate) fn error() -> Self {
+    /// Mermaid の暗い fill に載せるラベル。書き手が文字色を指定していない
+    /// 場合に使う。
+    pub(crate) fn on_dark_fill(fill: Color) -> Self {
         Self {
-            fg: Some(ROSE),
-            bold: true,
+            fg: Some(INK_LIGHT),
+            bg: Some(fill),
             ..Self::default()
-        }
-    }
-
-    /// 検索マッチ。地を明るく塗って本文から切り離す。前景を BASE に固定するの
-    /// は、元の span の色 (見出しの gold、コードの green) を残すと明るい地との
-    /// コントラストが足りず、塗った範囲ほど読みにくくなるため。
-    pub(crate) fn search() -> Self {
-        Self {
-            fg: Some(BASE),
-            bg: Some(YELLOW),
-            bold: true,
-            ..Self::default()
-        }
-    }
-
-    /// `n`/`N` でいま指しているマッチ。他のマッチと同じ形のまま色相だけ変え、
-    /// 画面に複数のマッチが出ていてもどれを指しているかが分かるようにする。
-    pub(crate) fn search_current() -> Self {
-        Self {
-            bg: Some(PEACH),
-            ..Self::search()
         }
     }
 
     /// chrome (ステータス行・ヘルプパネル) の文字。本文のスタイルと違い、
     /// 色は呼び出し側が状態に応じて選ぶ。
     pub(crate) fn chrome(fg: Color) -> Self {
-        Self {
-            fg: Some(fg),
-            ..Self::default()
-        }
+        colored(fg)
     }
 
     /// chrome の主役となる文字。ステータス行ではファイル名だけに使い、
     /// 状態バッジは色だけで区別させて重みを一段落とす。
     pub(crate) fn chrome_strong(fg: Color) -> Self {
-        Self {
-            fg: Some(fg),
-            bold: true,
-            ..Self::default()
-        }
+        colored_bold(fg)
     }
 
     pub(crate) fn syntect(fg: syntect::highlighting::Color) -> Self {
@@ -411,15 +497,16 @@ pub(crate) fn line_with_search_highlight(
     line: &StyledLine,
     query: &str,
     current: bool,
+    scheme: &Scheme,
 ) -> StyledLine {
     if query.is_empty() {
         return line.clone();
     }
 
     let style = if current {
-        TextStyle::search_current()
+        scheme.search_current()
     } else {
-        TextStyle::search()
+        scheme.search()
     };
     let plain = line.plain_text();
     let ranges = find_match_ranges(&plain, query);
@@ -555,7 +642,7 @@ mod tests {
 
     #[test]
     fn bg_overlay_keeps_fg_and_splits_spans() {
-        let line = StyledLine::styled("hello world", TextStyle::code());
+        let line = StyledLine::styled("hello world", Scheme::DARK.code());
 
         let output = line_with_bg_ranges(&line, std::slice::from_ref(&(6..11)), Color::Red);
 
@@ -564,19 +651,12 @@ mod tests {
         assert_eq!(output.spans[0].style.bg, None);
         assert_eq!(output.spans[1].text, "world");
         assert_eq!(output.spans[1].style.bg, Some(Color::Red));
-        assert_eq!(output.spans[1].style.fg, TextStyle::code().fg);
+        assert_eq!(output.spans[1].style.fg, Scheme::DARK.code().fg);
     }
 
     #[test]
     fn line_bg_drops_a_foreground_picked_for_the_replaced_background() {
-        let line = StyledLine::styled(
-            "label",
-            TextStyle {
-                fg: Some(BASE),
-                bg: Some(YELLOW),
-                ..TextStyle::normal()
-            },
-        );
+        let line = StyledLine::styled("label", TextStyle::on_light_fill(Color::Yellow));
 
         let output = line_with_bg(&line, Color::Blue);
 
@@ -586,8 +666,8 @@ mod tests {
 
     #[test]
     fn line_bg_replaces_every_span_background() {
-        let mut line = StyledLine::styled("a", TextStyle::code());
-        line.push("b", TextStyle::heading(1));
+        let mut line = StyledLine::styled("a", Scheme::DARK.code());
+        line.push("b", Scheme::DARK.heading(1));
 
         let output = line_with_bg(&line, Color::Blue);
 
@@ -597,7 +677,7 @@ mod tests {
                 .iter()
                 .all(|span| span.style.bg == Some(Color::Blue))
         );
-        assert_eq!(output.spans[1].style.fg, TextStyle::heading(1).fg);
+        assert_eq!(output.spans[1].style.fg, Scheme::DARK.heading(1).fg);
         assert!(output.spans[1].style.bold);
     }
 }

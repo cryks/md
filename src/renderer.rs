@@ -4,12 +4,12 @@ use syntect::{easy::HighlightLines, parsing::SyntaxSet};
 use crate::{
     inline::render_inline,
     mermaid,
-    style::{StyledLine, TextStyle, display_width, wrap_lines},
+    style::{Scheme, StyledLine, TextStyle, display_width, wrap_lines},
     table,
 };
 
-pub(crate) fn render_markdown(source: &str, width: usize) -> RenderedDoc {
-    let mut renderer = MarkdownRenderer::new(width);
+pub(crate) fn render_markdown(source: &str, width: usize, scheme: &'static Scheme) -> RenderedDoc {
+    let mut renderer = MarkdownRenderer::new(width, scheme);
     renderer.render(source)
 }
 
@@ -17,7 +17,7 @@ pub(crate) fn render_markdown(source: &str, width: usize) -> RenderedDoc {
 pub(crate) struct RenderedDoc {
     pub(crate) lines: Vec<StyledLine>,
     /// h1-h3 の位置 (line 昇順)。h4 以下は sticky 対象外なので記録しない。
-    /// h3 までという境界は `TextStyle::heading` の「色付きは h3 まで」と同じ。
+    /// h3 までにするのは、`Scheme::heading` が色を付けるのも h3 までだから。
     pub(crate) headings: Vec<Heading>,
 }
 
@@ -35,23 +35,25 @@ pub(crate) struct Heading {
 
 struct MarkdownRenderer {
     width: usize,
+    scheme: &'static Scheme,
     syntax_set: SyntaxSet,
     theme: syntect::highlighting::Theme,
 }
 
 impl MarkdownRenderer {
-    fn new(width: usize) -> Self {
+    fn new(width: usize, scheme: &'static Scheme) -> Self {
         let syntax_set = SyntaxSet::load_defaults_newlines();
         let theme_set = syntect::highlighting::ThemeSet::load_defaults();
         let theme = theme_set
             .themes
-            .get("base16-ocean.dark")
+            .get(scheme.syntax_theme)
             .cloned()
             .or_else(|| theme_set.themes.values().next().cloned())
             .unwrap_or_default();
 
         Self {
             width: width.max(1),
+            scheme,
             syntax_set,
             theme,
         }
@@ -79,7 +81,11 @@ impl MarkdownRenderer {
             }
 
             if let Some(end) = table::table_at(&lines, index) {
-                output.extend(table::render_table(&lines[index..end], self.width));
+                output.extend(table::render_table(
+                    &lines[index..end],
+                    self.width,
+                    self.scheme,
+                ));
                 index = end;
                 continue;
             }
@@ -133,9 +139,9 @@ impl MarkdownRenderer {
             .find_map(|(index, line)| matches!(line.trim(), "---" | "...").then_some(index))?;
 
         let mut output = Vec::new();
-        output.push(StyledLine::styled(lines[0], TextStyle::marker()));
+        output.push(StyledLine::styled(lines[0], self.scheme.marker()));
         output.extend(self.highlight_code("yaml", &lines[1..end]));
-        output.push(StyledLine::styled(lines[end], TextStyle::marker()));
+        output.push(StyledLine::styled(lines[end], self.scheme.marker()));
         Some((end + 1, output))
     }
 
@@ -174,31 +180,31 @@ impl MarkdownRenderer {
 
         if language.eq_ignore_ascii_case("mermaid") {
             let source = body.join("\n");
-            match mermaid::render(&source, self.width) {
+            match mermaid::render(&source, self.width, self.scheme) {
                 Ok(rendered_lines) => {
-                    output.push(StyledLine::styled(*line, TextStyle::marker()));
+                    output.push(StyledLine::styled(*line, self.scheme.marker()));
                     output.extend(rendered_lines);
                     if has_closing_fence {
-                        output.push(StyledLine::styled(lines[end], TextStyle::marker()));
+                        output.push(StyledLine::styled(lines[end], self.scheme.marker()));
                     }
                 }
                 Err(error) => {
                     output.push(StyledLine::styled(
                         format!("Mermaid render error: {error}"),
-                        TextStyle::error(),
+                        self.scheme.error(),
                     ));
-                    output.push(StyledLine::styled(*line, TextStyle::marker()));
+                    output.push(StyledLine::styled(*line, self.scheme.marker()));
                     output.extend(self.highlight_code(&language, &body));
                     if has_closing_fence {
-                        output.push(StyledLine::styled(lines[end], TextStyle::marker()));
+                        output.push(StyledLine::styled(lines[end], self.scheme.marker()));
                     }
                 }
             }
         } else {
-            output.push(StyledLine::styled(*line, TextStyle::marker()));
+            output.push(StyledLine::styled(*line, self.scheme.marker()));
             output.extend(self.highlight_code(&language, &body));
             if has_closing_fence {
-                output.push(StyledLine::styled(lines[end], TextStyle::marker()));
+                output.push(StyledLine::styled(lines[end], self.scheme.marker()));
             }
         }
 
@@ -224,13 +230,13 @@ impl MarkdownRenderer {
             end += 1;
         }
 
-        let bar = TextStyle::alert_bar(kind);
+        let bar = self.scheme.alert_bar(kind);
         let mut title = StyledLine::styled(ALERT_BAR, bar);
-        title.push(kind.label(), TextStyle::alert_title(kind));
+        title.push(kind.label(), self.scheme.alert_title(kind));
         let mut output = vec![title];
         let body_width = self.width.saturating_sub(display_width(ALERT_BAR));
         for text in body {
-            for wrapped in wrap_lines(&[render_inline(text)], body_width) {
+            for wrapped in wrap_lines(&[render_inline(text, self.scheme)], body_width) {
                 let mut row = StyledLine::styled(ALERT_BAR, bar);
                 row.spans.extend(wrapped.spans);
                 output.push(row);
@@ -257,7 +263,7 @@ impl MarkdownRenderer {
                     }
                     output.push(line);
                 }
-                Err(_) => output.push(StyledLine::styled(*raw_line, TextStyle::code())),
+                Err(_) => output.push(StyledLine::styled(*raw_line, self.scheme.code())),
             }
         }
 
@@ -271,8 +277,8 @@ impl MarkdownRenderer {
 
         if let Some((level, prefix)) = heading_at(line) {
             let mut output = StyledLine::empty();
-            output.push(&line[..prefix], TextStyle::marker());
-            output.push(line[prefix..].trim_end(), TextStyle::heading(level));
+            output.push(&line[..prefix], self.scheme.marker());
+            output.push(line[prefix..].trim_end(), self.scheme.heading(level));
 
             // 見出しの右に罫線を伸ばし、届く位置と太さでレベルの段差を作る:
             // h1 は画面幅までの太線、h2 は画面幅までの細線、h3 は画面幅の
@@ -290,7 +296,7 @@ impl MarkdownRenderer {
                 if used + 4 <= target {
                     let glyph = if level == 1 { "━" } else { "─" };
                     output.push(" ", TextStyle::normal());
-                    output.push(glyph.repeat(target - used - 1), TextStyle::marker());
+                    output.push(glyph.repeat(target - used - 1), self.scheme.marker());
                 }
             }
             return output;
@@ -302,26 +308,26 @@ impl MarkdownRenderer {
         if let Some(rest) = trimmed.strip_prefix('>') {
             let mut output = StyledLine::empty();
             output.push(&line[..trimmed_start], TextStyle::normal());
-            output.push(">", TextStyle::marker());
-            output.push(rest, TextStyle::quote());
+            output.push(">", self.scheme.marker());
+            output.push(rest, self.scheme.quote());
             return output;
         }
 
         if let Some(marker_len) = list_marker_len(trimmed) {
             let mut output = StyledLine::empty();
             output.push(&line[..trimmed_start], TextStyle::normal());
-            output.push(&trimmed[..marker_len], TextStyle::list_marker());
+            output.push(&trimmed[..marker_len], self.scheme.list_marker());
             output
                 .spans
-                .extend(render_inline(&trimmed[marker_len..]).spans);
+                .extend(render_inline(&trimmed[marker_len..], self.scheme).spans);
             return output;
         }
 
         if is_rule(trimmed) {
-            return StyledLine::styled(line, TextStyle::marker());
+            return StyledLine::styled(line, self.scheme.marker());
         }
 
-        render_inline(line)
+        render_inline(line, self.scheme)
     }
 }
 
@@ -444,13 +450,13 @@ mod tests {
     }
 
     fn assert_renders_as_plain_quote(source: &str) {
-        let lines = render_markdown(source, 40).lines;
+        let lines = render_markdown(source, 40, &Scheme::DARK).lines;
 
         assert_eq!(lines.len(), source.lines().count());
         for (line, source_line) in lines.iter().zip(source.lines()) {
             assert_eq!(line.plain_text(), source_line);
             assert_eq!(line.spans[0].text, ">");
-            assert_eq!(line.spans[0].style, TextStyle::marker());
+            assert_eq!(line.spans[0].style, Scheme::DARK.marker());
         }
     }
 
@@ -465,7 +471,7 @@ mod tests {
         ];
 
         for (marker, color) in levels {
-            let lines = render_markdown(&format!("> [!{marker}]\n> body"), 40).lines;
+            let lines = render_markdown(&format!("> [!{marker}]\n> body"), 40, &Scheme::DARK).lines;
 
             assert_eq!(lines.len(), 2, "{marker}");
             for line in &lines {
@@ -476,7 +482,7 @@ mod tests {
 
     #[test]
     fn alert_title_row_is_bold_in_its_level_color() {
-        let lines = render_markdown("> [!WARNING]\n> body", 40).lines;
+        let lines = render_markdown("> [!WARNING]\n> body", 40, &Scheme::DARK).lines;
         let yellow = rgb(0xF9, 0xE2, 0xAF);
 
         assert!(
@@ -490,7 +496,7 @@ mod tests {
 
     #[test]
     fn alert_bar_continues_on_wrapped_rows() {
-        let lines = render_markdown("> [!NOTE]\n> abcdefghijklmnopqrst", 12).lines;
+        let lines = render_markdown("> [!NOTE]\n> abcdefghijklmnopqrst", 12, &Scheme::DARK).lines;
         let blue = rgb(0x89, 0xB4, 0xFA);
 
         assert_eq!(lines.len(), 3);
@@ -510,7 +516,7 @@ mod tests {
         let yellow = rgb(0xF9, 0xE2, 0xAF);
 
         for marker in ["[!warning]", "[!Warning]"] {
-            let lines = render_markdown(&format!("> {marker}\n> body"), 40).lines;
+            let lines = render_markdown(&format!("> {marker}\n> body"), 40, &Scheme::DARK).lines;
 
             assert!(
                 lines.iter().all(|line| row_bar_color(line) == yellow),
@@ -522,7 +528,7 @@ mod tests {
     #[test]
     fn indented_alert_marker_stays_a_plain_quote() {
         let source = "- item\n  > [!NOTE]\n  > text";
-        let lines = render_markdown(source, 40).lines;
+        let lines = render_markdown(source, 40, &Scheme::DARK).lines;
 
         let texts: Vec<String> = lines.iter().map(StyledLine::plain_text).collect();
         assert_eq!(texts, source.lines().collect::<Vec<_>>());
@@ -535,7 +541,7 @@ mod tests {
 
     #[test]
     fn alert_consumes_its_marker_and_keeps_the_text_after_it() {
-        let texts = render_markdown("> [!NOTE] first\n> second", 40)
+        let texts = render_markdown("> [!NOTE] first\n> second", 40, &Scheme::DARK)
             .lines
             .into_iter()
             .map(|line| line.plain_text())
@@ -549,7 +555,7 @@ mod tests {
 
     #[test]
     fn blank_quote_row_inside_alert_keeps_the_bar() {
-        let lines = render_markdown("> [!TIP]\n> a\n>\n> b", 40).lines;
+        let lines = render_markdown("> [!TIP]\n> a\n>\n> b", 40, &Scheme::DARK).lines;
         let green = rgb(0xA6, 0xE3, 0xA1);
 
         assert_eq!(lines.len(), 4);
@@ -558,7 +564,7 @@ mod tests {
 
     #[test]
     fn alert_ends_at_the_first_line_outside_the_quote() {
-        let lines = render_markdown("> [!NOTE]\n> a\n\nafter", 40).lines;
+        let lines = render_markdown("> [!NOTE]\n> a\n\nafter", 40, &Scheme::DARK).lines;
 
         assert_eq!(row_bar_color(&lines[1]), rgb(0x89, 0xB4, 0xFA));
         assert!(lines[2].spans.is_empty());
@@ -568,20 +574,20 @@ mod tests {
 
     #[test]
     fn alert_body_keeps_inline_styles() {
-        let lines = render_markdown("> [!NOTE]\n> run `deploy.sh` now", 40).lines;
+        let lines = render_markdown("> [!NOTE]\n> run `deploy.sh` now", 40, &Scheme::DARK).lines;
 
         assert!(
             lines[1]
                 .spans
                 .iter()
-                .any(|span| span.text == "deploy.sh" && span.style == TextStyle::code())
+                .any(|span| span.text == "deploy.sh" && span.style == Scheme::DARK.code())
         );
     }
 
     #[test]
     fn renders_table_as_box() {
         let source = "| name | value |\n| --- | ---: |\n| alpha | 10 |";
-        let output = render_markdown(source, 80)
+        let output = render_markdown(source, 80, &Scheme::DARK)
             .lines
             .into_iter()
             .map(|line| line.plain_text())
@@ -595,7 +601,7 @@ mod tests {
     #[test]
     fn renders_mermaid_block_as_diagram() {
         let source = "```mermaid\ngraph LR; A[Build] --> B[Test]\n```";
-        let output = render_markdown(source, 80)
+        let output = render_markdown(source, 80, &Scheme::DARK)
             .lines
             .into_iter()
             .map(|line| line.plain_text())
@@ -609,7 +615,7 @@ mod tests {
 
     #[test]
     fn highlights_yaml_frontmatter() {
-        let lines = render_markdown("---\ntitle: Hello\n---\n# Body", 80).lines;
+        let lines = render_markdown("---\ntitle: Hello\n---\n# Body", 80, &Scheme::DARK).lines;
 
         assert_eq!(lines[0].plain_text(), "---");
         assert_eq!(lines[2].plain_text(), "---");
@@ -623,14 +629,14 @@ mod tests {
 
     #[test]
     fn renders_list_item_with_subtle_marker() {
-        let lines = render_markdown("- alpha", 80).lines;
+        let lines = render_markdown("- alpha", 80, &Scheme::DARK).lines;
 
         assert_eq!(lines[0].plain_text(), "- alpha");
         assert!(
             lines[0]
                 .spans
                 .iter()
-                .any(|span| span.text == "- " && span.style.fg == TextStyle::list_marker().fg)
+                .any(|span| span.text == "- " && span.style.fg == Scheme::DARK.list_marker().fg)
         );
         assert!(
             lines[0]
@@ -642,7 +648,7 @@ mod tests {
 
     #[test]
     fn h1_and_h2_extend_rule_to_terminal_width() {
-        let lines = render_markdown("# Title\n\ntext\n\n## Section", 40).lines;
+        let lines = render_markdown("# Title\n\ntext\n\n## Section", 40, &Scheme::DARK).lines;
 
         let h1 = &lines[0];
         assert_eq!(display_width(&h1.plain_text()), 40);
@@ -658,7 +664,7 @@ mod tests {
 
     #[test]
     fn h3_rule_extends_to_half_width() {
-        let lines = render_markdown("### Section", 40).lines;
+        let lines = render_markdown("### Section", 40, &Scheme::DARK).lines;
 
         assert_eq!(display_width(&lines[0].plain_text()), 20);
         assert!(lines[0].plain_text().ends_with('─'));
@@ -666,7 +672,7 @@ mod tests {
 
     #[test]
     fn h4_has_no_rule() {
-        let lines = render_markdown("#### Section", 40).lines;
+        let lines = render_markdown("#### Section", 40, &Scheme::DARK).lines;
 
         assert_eq!(lines[0].plain_text(), "#### Section");
     }
@@ -674,14 +680,14 @@ mod tests {
     #[test]
     fn skips_rule_when_heading_leaves_no_room() {
         // 区切り空白 1 + 罫線 3 セルが入らない幅では罫線を引かない
-        let lines = render_markdown("## abcdef", 12).lines;
+        let lines = render_markdown("## abcdef", 12, &Scheme::DARK).lines;
 
         assert!(!lines[0].plain_text().contains('─'));
     }
 
     #[test]
     fn h2_gets_two_blank_lines_before_it() {
-        let texts = render_markdown("body\n\n## Section", 40)
+        let texts = render_markdown("body\n\n## Section", 40, &Scheme::DARK)
             .lines
             .into_iter()
             .map(|line| line.plain_text())
@@ -695,7 +701,7 @@ mod tests {
 
     #[test]
     fn leading_heading_gets_no_extra_blank() {
-        let lines = render_markdown("# Title", 40).lines;
+        let lines = render_markdown("# Title", 40, &Scheme::DARK).lines;
 
         assert!(lines[0].plain_text().starts_with("# Title"));
     }
@@ -704,7 +710,11 @@ mod tests {
     fn heading_positions_point_at_their_lines() {
         // pad_section_gap が h2 の前へ挿入する空行込みで line が実位置を指し、
         // h4 は headings に入らない。
-        let doc = render_markdown("# A\n\nbody\n\n## B\n\ntext\n\n#### deep\n\n### C", 40);
+        let doc = render_markdown(
+            "# A\n\nbody\n\n## B\n\ntext\n\n#### deep\n\n### C",
+            40,
+            &Scheme::DARK,
+        );
 
         let described = doc
             .headings
@@ -723,7 +733,7 @@ mod tests {
     #[test]
     fn preserves_code_block_overflow_for_horizontal_scroll() {
         let source = "```text\nabcdefghijklmnopqrstuvwxyz\n```";
-        let lines = render_markdown(source, 10).lines;
+        let lines = render_markdown(source, 10, &Scheme::DARK).lines;
 
         assert!(
             lines

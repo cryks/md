@@ -74,8 +74,8 @@ graph LR; A[Commit] --> B[Build] --> C[Test] --> D[Ship]
 - **Snapshot diff** — pin the current state, edit the file, and blink
   between before and after with changed words highlighted.
 
-Colors are 24-bit RGB (a Catppuccin-Mocha-flavored palette tuned for dark
-backgrounds), so a truecolor terminal is expected.
+Colors are 24-bit RGB, so a truecolor terminal is expected. There are two
+[color schemes](#color-scheme), one for dark backgrounds and one for light.
 
 ## Install
 
@@ -88,8 +88,9 @@ cargo install --path .
 ## Usage
 
 ```sh
-md README.md          # open a file
-md --watch notes.md   # open and live-reload on change
+md README.md                 # open a file
+md --watch notes.md          # open and live-reload on change
+md --scheme light notes.md   # use the light color scheme
 ```
 
 ### Keys
@@ -117,6 +118,20 @@ md --watch notes.md   # open and live-reload on change
 
 The pager holds the mouse while it runs, so selecting text with the pointer
 needs `Shift` (`Option` in macOS Terminal.app and iTerm2).
+
+## Color scheme
+
+The dark scheme is a Catppuccin-Mocha-flavored pastel palette. The light scheme
+keeps the same hues and darkens them until they read on a white page.
+`--scheme dark` or `--scheme light` picks one.
+
+Without `--scheme`, `md` asks the terminal at startup. It first asks for the
+background color (OSC 11) and compares it with the text color. A terminal that
+does not know that query is asked for its color mode (`CSI ? 996 n`) instead.
+A terminal that answers neither gets the dark scheme.
+
+The scheme is chosen once: switching the terminal's theme while `md` is open
+does not change it. `md` never paints the page background itself.
 
 ## Sticky headings
 
@@ -174,11 +189,13 @@ Colors written in the source take precedence: in flowcharts and state diagrams,
 `fill`, `stroke` and `color` set through `style`, `classDef` and `linkStyle`.
 Pie slices cycle through twelve colors.
 
-Two adjustments keep source colors readable on a dark background. A light
-`fill` with no `color` gets a dark label. A `stroke` or `color` with less than
-about 2:1 contrast against the background is ignored in favor of the palette.
-This catches the `#333` common in examples written for a white page, and pure
-blue as well.
+Two adjustments keep source colors readable. A `fill` with no `color` gets a
+dark label when the fill is light and a light label when it is dark. A `stroke`
+or `color` with less than about 2:1 contrast against the background of the
+scheme is ignored in favor of the palette. In the dark scheme this catches the
+`#333` common in examples written for a white page, and pure blue as well. In
+the light scheme it catches pale colors such as yellow, including the yellow
+and amber pie slices, which are drawn in the bar color.
 
 mermaid-text cannot draw the cross (`-x`, `--x`) and open (`-)`, `--)`)
 arrows of sequence diagrams, so they are drawn as plain arrows (`->>`,

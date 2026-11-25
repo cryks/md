@@ -15,11 +15,15 @@ use mermaid_text::{
 
 use unicode_width::UnicodeWidthChar;
 
-use crate::style::{StyledLine, TextStyle};
+use crate::style::{Scheme, StyledLine, TextStyle};
 
 const ESC: char = '\u{1b}';
 
-pub(crate) fn render(source: &str, width: usize) -> Result<Vec<StyledLine>, mermaid_text::Error> {
+pub(crate) fn render(
+    source: &str,
+    width: usize,
+    scheme: &Scheme,
+) -> Result<Vec<StyledLine>, mermaid_text::Error> {
     let rendered = mermaid_text::render_with_options(
         &compatible_source(source),
         &RenderOptions {
@@ -29,7 +33,7 @@ pub(crate) fn render(source: &str, width: usize) -> Result<Vec<StyledLine>, merm
         },
     )?;
 
-    Ok(Canvas::parse(&rendered).paint())
+    Ok(Canvas::parse(&rendered).paint(scheme))
 }
 
 /// mermaid-text 0.58 が読めない書き方を、読める書き方へ直す。
@@ -153,7 +157,7 @@ impl Canvas {
         }
     }
 
-    fn paint(&self) -> Vec<StyledLine> {
+    fn paint(&self, scheme: &Scheme) -> Vec<StyledLine> {
         let box_colors = self.box_colors();
         self.rows
             .iter()
@@ -163,10 +167,10 @@ impl Canvas {
                 for (cell, box_color) in cells.iter().zip(colors) {
                     let Some(cell) = cell else { continue };
                     let fallback = match box_color {
-                        Some(index) => TextStyle::diagram_box(*index),
-                        None => glyph_style(cell.ch),
+                        Some(index) => scheme.diagram_box(*index),
+                        None => glyph_style(cell.ch, scheme),
                     };
-                    line.push(cell.text(), cell.colors.style().unwrap_or(fallback));
+                    line.push(cell.text(), cell.colors.style(scheme).unwrap_or(fallback));
                 }
                 line
             })
@@ -346,22 +350,27 @@ impl SourceColors {
         }
     }
 
-    /// 書き手の色を写したスタイル。色の指定がないセルと、ダーク背景に溶ける
-    /// 線の色だけの指定は None にして、`md` の配色に任せる。
-    fn style(self) -> Option<TextStyle> {
+    /// 書き手の色を写したスタイル。色の指定がないセルと、地に溶ける線の色
+    /// だけの指定は None にして、`md` の配色に任せる。
+    fn style(self, scheme: &Scheme) -> Option<TextStyle> {
         match (self.fg, self.bg) {
-            // fill だけの指定では文字色が決まらない。明るい塗りには暗い文字を
-            // 載せ、暗い塗りでは本文と同じ既定色に任せる。
+            // fill だけの指定では文字色が決まらないので、塗りの明るさから選ぶ。
             (None, Some(fill)) if fill.is_light() => Some(TextStyle::on_light_fill(fill.color())),
-            (fg, Some(fill)) => Some(TextStyle {
-                fg: fg.map(Rgb::color),
+            (None, Some(fill)) => Some(TextStyle::on_dark_fill(fill.color())),
+            (Some(fg), Some(fill)) => Some(TextStyle {
+                fg: Some(fg.color()),
                 bg: Some(fill.color()),
                 ..TextStyle::normal()
             }),
-            (Some(fg), None) if fg.is_visible_on_dark() => Some(TextStyle {
-                fg: Some(fg.color()),
-                ..TextStyle::normal()
-            }),
+            // Mermaid の作例は白い紙を前提に `stroke:#333` のような暗い色を指定
+            // することが多く、ダーク背景でそのまま使うと線が消える。ライト
+            // 背景では、明るすぎる色で同じことが起きる。
+            (Some(fg), None) if scheme.visible_luminance.contains(&fg.luminance()) => {
+                Some(TextStyle {
+                    fg: Some(fg.color()),
+                    ..TextStyle::normal()
+                })
+            }
             _ => None,
         }
     }
@@ -401,27 +410,19 @@ impl Rgb {
     fn is_light(self) -> bool {
         self.luminance() > 0.179
     }
-
-    /// ダーク背景の上で線や文字として見分けられるか。Mermaid の作例は白い紙を
-    /// 前提に `stroke:#333` のような暗い色を指定することが多く、そのまま使う
-    /// と線が背景に溶けて消える。0.08 は、配色が前提にするダーク背景
-    /// (#1E1E2E) に対するコントラスト比がおよそ 2:1 になる輝度。
-    fn is_visible_on_dark(self) -> bool {
-        self.luminance() >= 0.08
-    }
 }
 
 /// 箱の外にあるセルの配色。mermaid-text は図の構造を返さないので、文字の
 /// Unicode ブロックから矢じり・線・棒・ラベルを見分ける。
-fn glyph_style(ch: char) -> TextStyle {
+fn glyph_style(ch: char, scheme: &Scheme) -> TextStyle {
     match ch {
         // Block Elements の網掛け 3 種と、journey の空の星。
-        '░'..='▓' | '☆' => TextStyle::diagram_bar_track(),
+        '░'..='▓' | '☆' => scheme.diagram_bar_track(),
         // 残りの Block Elements と、journey の塗られた星。
-        '\u{2580}'..='\u{259F}' | '★' => TextStyle::diagram_bar(),
-        ch if is_arrow_tip(ch) => TextStyle::diagram_arrow(),
+        '\u{2580}'..='\u{259F}' | '★' => scheme.diagram_bar(),
+        ch if is_arrow_tip(ch) => scheme.diagram_arrow(),
         // Box Drawing と、残りの Geometric Shapes (state の始点 ● など)。
-        '\u{2500}'..='\u{257F}' | '\u{25A0}'..='\u{25FF}' => TextStyle::diagram_line(),
+        '\u{2500}'..='\u{257F}' | '\u{25A0}'..='\u{25FF}' => scheme.diagram_line(),
         _ => TextStyle::normal(),
     }
 }
@@ -432,6 +433,10 @@ mod tests {
 
     fn rgb(r: u8, g: u8, b: u8) -> Color {
         Color::Rgb { r, g, b }
+    }
+
+    fn render_dark(source: &str, width: usize) -> Result<Vec<StyledLine>, mermaid_text::Error> {
+        render(source, width, &Scheme::DARK)
     }
 
     fn plain_text(lines: &[StyledLine]) -> String {
@@ -473,7 +478,7 @@ mod tests {
     #[test]
     fn cross_and_open_arrows_keep_solid_or_dashed_lines() {
         for (arrow, dashed) in [("--x", true), ("--)", true), ("-x", false), ("-)", false)] {
-            let lines = render(&format!("sequenceDiagram\nA{arrow}B: ping"), 80).unwrap();
+            let lines = render_dark(&format!("sequenceDiagram\nA{arrow}B: ping"), 80).unwrap();
             let line = arrow_below(&lines, "ping");
 
             assert_eq!(line.contains('┄'), dashed, "{arrow}");
@@ -483,14 +488,15 @@ mod tests {
 
     #[test]
     fn arrow_like_text_in_a_message_is_kept() {
-        let lines = render("sequenceDiagram\nA--xB: retry -x or -) later", 80).unwrap();
+        let lines = render_dark("sequenceDiagram\nA--xB: retry -x or -) later", 80).unwrap();
 
         assert!(plain_text(&lines).contains("retry -x or -) later"));
     }
 
     #[test]
     fn deactivation_mark_before_an_id_starting_with_x_is_not_an_arrow() {
-        let lines = render("sequenceDiagram\nxavier->>+B: call\nB->>-xavier: done", 80).unwrap();
+        let lines =
+            render_dark("sequenceDiagram\nxavier->>+B: call\nB->>-xavier: done", 80).unwrap();
 
         assert_eq!(participant_names(&lines), ["xavier", "B"]);
     }
@@ -501,7 +507,7 @@ mod tests {
             ("svc-xray->>B: hi\nB-->>svc-xray: ok", "svc-xray"),
             ("api-)x->>B: hi", "api-)x"),
         ] {
-            let lines = render(&format!("sequenceDiagram\n{source}"), 80).unwrap();
+            let lines = render_dark(&format!("sequenceDiagram\n{source}"), 80).unwrap();
 
             assert_eq!(participant_names(&lines), [sender, "B"], "{source}");
         }
@@ -509,7 +515,7 @@ mod tests {
 
     #[test]
     fn keyword_line_with_an_arrow_like_word_is_kept() {
-        let lines = render(
+        let lines = render_dark(
             "sequenceDiagram\nparticipant A as non-xml\nloop re-)try\nA->>B: hi\nend",
             80,
         )
@@ -522,7 +528,7 @@ mod tests {
 
     #[test]
     fn flowchart_cross_edge_keeps_its_cross() {
-        let lines = render("graph LR\nA --x B", 80).unwrap();
+        let lines = render_dark("graph LR\nA --x B", 80).unwrap();
 
         assert!(plain_text(&lines).contains('×'));
     }
@@ -536,7 +542,7 @@ mod tests {
             "subgraph \"Stack: staging\"",
         ] {
             let source = format!("flowchart LR\n{header}\nA --> B\nend");
-            let text = plain_text(&render(&source, 80).unwrap());
+            let text = plain_text(&render_dark(&source, 80).unwrap());
 
             assert!(text.contains("Stack: staging"), "{header}");
             assert!(!text.contains('"'), "{header}");
@@ -545,7 +551,7 @@ mod tests {
 
     #[test]
     fn click_link_leaves_no_escape_in_the_text() {
-        let lines = render(
+        let lines = render_dark(
             "graph LR\nA[Build] --> B[Test]\nclick B \"https://example.com\"",
             80,
         )
@@ -559,16 +565,16 @@ mod tests {
 
     #[test]
     fn source_stroke_colors_the_node_border() {
-        let lines = render("graph LR\nA[Build]\nstyle A stroke:#ff0000", 80).unwrap();
+        let lines = render_dark("graph LR\nA[Build]\nstyle A stroke:#ff0000", 80).unwrap();
 
         assert_eq!(style_of(&lines, "┌").fg, Some(rgb(255, 0, 0)));
-        assert_eq!(style_of(&lines, "Build"), TextStyle::diagram_box(0));
+        assert_eq!(style_of(&lines, "Build"), Scheme::DARK.diagram_box(0));
         assert!(!plain_text(&lines).contains(ESC));
     }
 
     #[test]
     fn light_fill_gets_a_dark_label() {
-        let lines = render("graph LR\nA[Build]\nstyle A fill:#ff99ff", 80).unwrap();
+        let lines = render_dark("graph LR\nA[Build]\nstyle A fill:#ff99ff", 80).unwrap();
 
         assert_eq!(
             style_of(&lines, "Build"),
@@ -577,84 +583,91 @@ mod tests {
     }
 
     #[test]
-    fn dark_fill_keeps_the_default_label_color() {
-        let lines = render("graph LR\nA[Build]\nstyle A fill:#333366", 80).unwrap();
-        let label = style_of(&lines, "Build");
+    fn dark_fill_gets_a_light_label() {
+        for scheme in [&Scheme::DARK, &Scheme::LIGHT] {
+            let lines = render("graph LR\nA[Build]\nstyle A fill:#333366", 80, scheme).unwrap();
 
-        assert_eq!(label.bg, Some(rgb(51, 51, 102)));
-        assert_eq!(label.fg, None);
+            assert_eq!(
+                style_of(&lines, "Build"),
+                TextStyle::on_dark_fill(rgb(51, 51, 102))
+            );
+        }
     }
 
     #[test]
     fn each_box_gets_its_own_color_and_edges_keep_the_line_color() {
-        let lines = render("graph LR\nA[Build] --> B[Test]", 80).unwrap();
+        let lines = render_dark("graph LR\nA[Build] --> B[Test]", 80).unwrap();
 
-        assert_eq!(style_of(&lines, "┌"), TextStyle::diagram_box(0));
-        assert_eq!(style_of(&lines, "Build"), TextStyle::diagram_box(0));
-        assert_eq!(style_of(&lines, "Test"), TextStyle::diagram_box(1));
-        assert_eq!(style_of(&lines[1..2], "─"), TextStyle::diagram_line());
-        assert_eq!(style_of(&lines, "▸"), TextStyle::diagram_arrow());
+        assert_eq!(style_of(&lines, "┌"), Scheme::DARK.diagram_box(0));
+        assert_eq!(style_of(&lines, "Build"), Scheme::DARK.diagram_box(0));
+        assert_eq!(style_of(&lines, "Test"), Scheme::DARK.diagram_box(1));
+        assert_eq!(style_of(&lines[1..2], "─"), Scheme::DARK.diagram_line());
+        assert_eq!(style_of(&lines, "▸"), Scheme::DARK.diagram_arrow());
     }
 
     #[test]
     fn participant_boxes_are_found_by_display_column() {
-        let lines = render("sequenceDiagram\nparticipant A as 転送先\nA->>B: hi", 80).unwrap();
+        let lines = render_dark("sequenceDiagram\nparticipant A as 転送先\nA->>B: hi", 80).unwrap();
         let (top, bottom) = (&lines[..3], &lines[lines.len() - 3..]);
 
-        assert_eq!(style_of(top, "┐"), TextStyle::diagram_box(0));
-        assert_eq!(style_of(top, "転送先"), TextStyle::diagram_box(0));
-        assert_eq!(style_of(bottom, "転送先"), TextStyle::diagram_box(0));
-        assert_eq!(style_of(top, "B"), TextStyle::diagram_box(1));
-        assert_eq!(style_of(bottom, "B"), TextStyle::diagram_box(1));
+        assert_eq!(style_of(top, "┐"), Scheme::DARK.diagram_box(0));
+        assert_eq!(style_of(top, "転送先"), Scheme::DARK.diagram_box(0));
+        assert_eq!(style_of(bottom, "転送先"), Scheme::DARK.diagram_box(0));
+        assert_eq!(style_of(top, "B"), Scheme::DARK.diagram_box(1));
+        assert_eq!(style_of(bottom, "B"), Scheme::DARK.diagram_box(1));
     }
 
     #[test]
     fn zero_width_characters_do_not_shift_the_boxes_after_them() {
         for label in ["⚠\u{FE0F} 注意", "テ\u{3099}ータ", "Cafe\u{301}"] {
-            let lines = render(&format!("graph LR\nA[{label}] --> B[ok]"), 80).unwrap();
+            let lines = render_dark(&format!("graph LR\nA[{label}] --> B[ok]"), 80).unwrap();
 
             assert_eq!(
                 style_of(&lines, label),
-                TextStyle::diagram_box(0),
+                Scheme::DARK.diagram_box(0),
                 "{label}"
             );
-            assert_eq!(style_of(&lines, "ok"), TextStyle::diagram_box(1), "{label}");
+            assert_eq!(
+                style_of(&lines, "ok"),
+                Scheme::DARK.diagram_box(1),
+                "{label}"
+            );
         }
     }
 
     #[test]
     fn zero_width_character_in_a_participant_keeps_both_ends_colored() {
-        let lines = render(
+        let lines = render_dark(
             "sequenceDiagram\nparticipant A as Cafe\u{301}\nA->>B: hi",
             80,
         )
         .unwrap();
 
         for end in [&lines[..3], &lines[lines.len() - 3..]] {
-            assert_eq!(style_of(end, "Cafe\u{301}"), TextStyle::diagram_box(0));
-            assert_eq!(style_of(end, "B"), TextStyle::diagram_box(1));
+            assert_eq!(style_of(end, "Cafe\u{301}"), Scheme::DARK.diagram_box(0));
+            assert_eq!(style_of(end, "B"), Scheme::DARK.diagram_box(1));
         }
     }
 
     #[test]
     fn decision_and_round_shapes_are_boxes_too() {
-        let lines = render("graph LR\nA{Check} --> B{{Hex}} --> C((Retry))", 80).unwrap();
+        let lines = render_dark("graph LR\nA{Check} --> B{{Hex}} --> C((Retry))", 80).unwrap();
 
-        assert_eq!(style_of(&lines, "Check"), TextStyle::diagram_box(0));
-        assert_eq!(style_of(&lines, "Hex"), TextStyle::diagram_box(1));
-        assert_eq!(style_of(&lines, "Retry"), TextStyle::diagram_box(2));
+        assert_eq!(style_of(&lines, "Check"), Scheme::DARK.diagram_box(0));
+        assert_eq!(style_of(&lines, "Hex"), Scheme::DARK.diagram_box(1));
+        assert_eq!(style_of(&lines, "Retry"), Scheme::DARK.diagram_box(2));
     }
 
     #[test]
     fn arrow_tip_on_a_box_edge_takes_the_box_color() {
-        let lines = render("graph TD\nA[Top] --> B[Bottom]", 80).unwrap();
+        let lines = render_dark("graph TD\nA[Top] --> B[Bottom]", 80).unwrap();
 
-        assert_eq!(style_of(&lines, "▾"), TextStyle::diagram_box(1));
+        assert_eq!(style_of(&lines, "▾"), Scheme::DARK.diagram_box(1));
     }
 
     #[test]
     fn lines_closing_on_three_sides_are_not_a_box() {
-        let lines = render(
+        let lines = render_dark(
             "gitGraph\ncommit\nbranch dev\ncheckout dev\ncommit\ncheckout main\nmerge dev",
             80,
         )
@@ -665,28 +678,50 @@ mod tests {
 
     #[test]
     fn a_box_around_another_box_keeps_the_line_color() {
-        let lines = render("graph LR\nA(((Done)))", 80).unwrap();
+        let lines = render_dark("graph LR\nA(((Done)))", 80).unwrap();
 
-        assert_eq!(style_of(&lines, "╭"), TextStyle::diagram_line());
-        assert_eq!(style_of(&lines, "Done"), TextStyle::diagram_box(0));
+        assert_eq!(style_of(&lines, "╭"), Scheme::DARK.diagram_line());
+        assert_eq!(style_of(&lines, "Done"), Scheme::DARK.diagram_box(0));
     }
 
     #[test]
     fn stroke_too_dark_to_see_falls_back_to_the_palette() {
-        let lines = render("graph LR\nA[Build]\nstyle A stroke:#333333", 80).unwrap();
+        let lines = render_dark("graph LR\nA[Build]\nstyle A stroke:#333333", 80).unwrap();
 
-        assert_eq!(style_of(&lines, "┌"), TextStyle::diagram_box(0));
+        assert_eq!(style_of(&lines, "┌"), Scheme::DARK.diagram_box(0));
+    }
+
+    #[test]
+    fn stroke_too_light_to_see_on_a_light_page_falls_back_to_the_palette() {
+        let source = "graph LR\nA[Build]\nstyle A stroke:#ffff66";
+        let light = render(source, 80, &Scheme::LIGHT).unwrap();
+        let dark = render(source, 80, &Scheme::DARK).unwrap();
+
+        assert_eq!(style_of(&light, "┌"), Scheme::LIGHT.diagram_box(0));
+        assert_eq!(style_of(&dark, "┌").fg, Some(rgb(255, 255, 102)));
+    }
+
+    #[test]
+    fn dark_stroke_is_kept_on_a_light_page() {
+        let lines = render(
+            "graph LR\nA[Build]\nstyle A stroke:#333333",
+            80,
+            &Scheme::LIGHT,
+        )
+        .unwrap();
+
+        assert_eq!(style_of(&lines, "┌").fg, Some(rgb(51, 51, 51)));
     }
 
     #[test]
     fn bars_and_their_empty_track_get_separate_colors() {
-        let lines = render(
+        let lines = render_dark(
             "gantt\ndateFormat YYYY-MM-DD\nsection A\nFirst :a1, 2026-01-01, 5d\nSecond :after a1, 5d",
             80,
         )
         .unwrap();
 
-        assert_eq!(style_of(&lines, "█"), TextStyle::diagram_bar());
-        assert_eq!(style_of(&lines, "░"), TextStyle::diagram_bar_track());
+        assert_eq!(style_of(&lines, "█"), Scheme::DARK.diagram_bar());
+        assert_eq!(style_of(&lines, "░"), Scheme::DARK.diagram_bar_track());
     }
 }

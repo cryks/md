@@ -1,6 +1,6 @@
 use crate::{
     inline::render_inline_with_base,
-    style::{StyledLine, TextStyle, display_width},
+    style::{Scheme, StyledLine, TextStyle, display_width},
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -37,25 +37,25 @@ pub(crate) fn table_at(lines: &[&str], start: usize) -> Option<usize> {
     Some(end)
 }
 
-pub(crate) fn render_table(lines: &[&str], max_width: usize) -> Vec<StyledLine> {
+pub(crate) fn render_table(lines: &[&str], max_width: usize, scheme: &Scheme) -> Vec<StyledLine> {
     let table = parse_table(lines);
     let target_widths = column_widths(&table, max_width.max(12));
-    let wrapped_rows = wrap_rows(&table, &target_widths);
+    let wrapped_rows = wrap_rows(&table, &target_widths, scheme);
     let widths = effective_column_widths(&target_widths, &wrapped_rows);
     let mut output = Vec::new();
 
-    output.push(border("┌", "┬", "┐", &widths));
+    output.push(border("┌", "┬", "┐", &widths, scheme));
     if let Some(header) = wrapped_rows.first() {
-        output.extend(render_row(header, &widths, &table.aligns));
+        output.extend(render_row(header, &widths, &table.aligns, scheme));
     }
-    output.push(border("├", "┼", "┤", &widths));
+    output.push(border("├", "┼", "┤", &widths, scheme));
     for (row_index, row) in wrapped_rows.iter().skip(1).enumerate() {
-        output.extend(render_row(row, &widths, &table.aligns));
+        output.extend(render_row(row, &widths, &table.aligns, scheme));
         if row_index + 2 < wrapped_rows.len() {
-            output.push(border("├", "┼", "┤", &widths));
+            output.push(border("├", "┼", "┤", &widths, scheme));
         }
     }
-    output.push(border("└", "┴", "┘", &widths));
+    output.push(border("└", "┴", "┘", &widths, scheme));
 
     output
 }
@@ -174,21 +174,21 @@ fn column_widths(table: &Table, max_width: usize) -> Vec<usize> {
     shrunk
 }
 
-fn border(left: &str, middle: &str, right: &str, widths: &[usize]) -> StyledLine {
+fn border(left: &str, middle: &str, right: &str, widths: &[usize], scheme: &Scheme) -> StyledLine {
     let mut line = StyledLine::empty();
-    line.push(left, TextStyle::table_border());
+    line.push(left, scheme.table_border());
     for (index, width) in widths.iter().enumerate() {
-        line.push("─".repeat(width + 2), TextStyle::table_border());
+        line.push("─".repeat(width + 2), scheme.table_border());
         if index + 1 == widths.len() {
-            line.push(right, TextStyle::table_border());
+            line.push(right, scheme.table_border());
         } else {
-            line.push(middle, TextStyle::table_border());
+            line.push(middle, scheme.table_border());
         }
     }
     line
 }
 
-fn wrap_rows(table: &Table, widths: &[usize]) -> Vec<WrappedRow> {
+fn wrap_rows(table: &Table, widths: &[usize], scheme: &Scheme) -> Vec<WrappedRow> {
     table
         .rows
         .iter()
@@ -203,10 +203,11 @@ fn wrap_rows(table: &Table, widths: &[usize]) -> Vec<WrappedRow> {
                         cell,
                         *width,
                         if header {
-                            TextStyle::table_header()
+                            scheme.table_header()
                         } else {
                             TextStyle::normal()
                         },
+                        scheme,
                     )
                 })
                 .collect();
@@ -227,13 +228,18 @@ fn effective_column_widths(target_widths: &[usize], rows: &[WrappedRow]) -> Vec<
     widths
 }
 
-fn render_row(row: &WrappedRow, widths: &[usize], aligns: &[Align]) -> Vec<StyledLine> {
+fn render_row(
+    row: &WrappedRow,
+    widths: &[usize],
+    aligns: &[Align],
+    scheme: &Scheme,
+) -> Vec<StyledLine> {
     let height = row.cells.iter().map(Vec::len).max().unwrap_or(1);
     let mut output = Vec::new();
 
     for line_index in 0..height {
         let mut line = StyledLine::empty();
-        line.push("│", TextStyle::table_border());
+        line.push("│", scheme.table_border());
         for (cell_index, width) in widths.iter().enumerate() {
             let content = row.cells[cell_index]
                 .get(line_index)
@@ -244,14 +250,14 @@ fn render_row(row: &WrappedRow, widths: &[usize], aligns: &[Align]) -> Vec<Style
                 *width,
                 aligns[cell_index],
                 if row.header {
-                    TextStyle::table_header()
+                    scheme.table_header()
                 } else {
                     TextStyle::normal()
                 },
             );
-            line.push(" ", TextStyle::table_border());
+            line.push(" ", scheme.table_border());
             line.spans.extend(aligned.spans);
-            line.push(" │", TextStyle::table_border());
+            line.push(" │", scheme.table_border());
         }
         output.push(line);
     }
@@ -259,8 +265,8 @@ fn render_row(row: &WrappedRow, widths: &[usize], aligns: &[Align]) -> Vec<Style
     output
 }
 
-fn wrap_cell(cell: &str, width: usize, base_style: TextStyle) -> Vec<StyledLine> {
-    let inline = render_inline_with_base(cell, base_style);
+fn wrap_cell(cell: &str, width: usize, base_style: TextStyle, scheme: &Scheme) -> Vec<StyledLine> {
+    let inline = render_inline_with_base(cell, base_style, scheme);
     wrap_cell_line(&inline, width.max(1))
 }
 
@@ -394,7 +400,7 @@ mod tests {
             "| alpha | 10 |",
             "| beta | 20 |",
         ];
-        let rendered = render_table(&lines, 80)
+        let rendered = render_table(&lines, 80, &Scheme::DARK)
             .into_iter()
             .map(|line| line.plain_text())
             .collect::<Vec<_>>()
@@ -409,20 +415,20 @@ mod tests {
     #[test]
     fn renders_inline_markdown_in_cells() {
         let lines = ["| name |", "| --- |", "| `foobar` |"];
-        let rendered = render_table(&lines, 80);
+        let rendered = render_table(&lines, 80, &Scheme::DARK);
 
         assert!(
             rendered
                 .iter()
                 .flat_map(|line| &line.spans)
-                .any(|span| span.text == "foobar" && span.style == TextStyle::code())
+                .any(|span| span.text == "foobar" && span.style == Scheme::DARK.code())
         );
     }
 
     #[test]
     fn keeps_table_width_consistent_when_wrapped_cell_width_changes() {
         let lines = ["| text |", "| --- |", "| あいう、えお |"];
-        let rendered = render_table(&lines, 10);
+        let rendered = render_table(&lines, 10, &Scheme::DARK);
         let widths = rendered
             .iter()
             .map(|line| display_width(&line.plain_text()))
@@ -433,7 +439,8 @@ mod tests {
 
     #[test]
     fn keeps_english_words_unsplit_in_cells() {
-        let line = render_inline_with_base("supercalifragilistic", TextStyle::normal());
+        let line =
+            render_inline_with_base("supercalifragilistic", TextStyle::normal(), &Scheme::DARK);
         let wrapped = wrap_cell_line(&line, 6);
 
         assert_eq!(wrapped.len(), 1);
@@ -442,7 +449,7 @@ mod tests {
 
     #[test]
     fn does_not_apply_japanese_kinsoku_in_cells() {
-        let line = render_inline_with_base("あいう、えお", TextStyle::normal());
+        let line = render_inline_with_base("あいう、えお", TextStyle::normal(), &Scheme::DARK);
         let wrapped = wrap_cell_line(&line, 6)
             .into_iter()
             .map(|line| line.plain_text())

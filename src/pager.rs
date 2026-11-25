@@ -5,7 +5,8 @@
 //! 使わず、その場で読んで反映する。
 //!
 //! diff の基準 (snapshot) と表示層の状態もここが所有する。行の対応付けと行内の
-//! 変更 range は `diff` モジュールが計算し、この層は色と描画だけを持つ。
+//! 変更 range は `diff` モジュールが計算し、色は `style::Scheme` が持つ。この層は
+//! 描画だけを担う。
 
 use std::{
     cmp::Ordering,
@@ -33,13 +34,13 @@ use crossterm::{
 };
 
 use crate::{
+    color_mode,
     diff::{self, DiffLayers, DiffRow, RowKind},
     renderer,
     renderer::Heading,
-    style,
     style::{
-        StyledLine, TextStyle, display_width, line_with_bg, line_with_bg_ranges,
-        line_with_search_highlight, slice_line,
+        DiffPalette, Scheme, StyledLine, TextStyle, display_width, line_with_bg,
+        line_with_bg_ranges, line_with_search_highlight, slice_line,
     },
 };
 
@@ -79,10 +80,20 @@ const HELP_KEYS: &[(&str, &str)] = &[
 ///
 /// `watch` が有効な間は `path` を 250ms ごとに UTF-8 として読み直す。読み込みに
 /// 失敗しても表示中の内容は破棄せず、ステータス行に失敗状態を出して再試行する。
-pub(crate) fn run(path: PathBuf, source: String, watch: bool) -> Result<()> {
+///
+/// `scheme` が None なら、端末の地色に合う配色を選ぶ。
+pub(crate) fn run(
+    path: PathBuf,
+    source: String,
+    watch: bool,
+    scheme: Option<&'static Scheme>,
+) -> Result<()> {
+    // 端末への問い合わせは、crossterm がイベントを読み始める前に済ませる
+    // (理由は `color_mode` の冒頭)。
+    let scheme = scheme.unwrap_or_else(color_mode::terminal_scheme);
     let mut terminal = TerminalSession::enter()?;
     let (width, height) = terminal::size()?;
-    let mut app = App::new(path, source, width, height, watch);
+    let mut app = App::new(path, source, width, height, watch, scheme);
     app.draw(terminal.writer())?;
     let mut last_watch_check = Instant::now();
 
@@ -229,53 +240,6 @@ enum DiffView {
     Old,
 }
 
-/// diff 層の背景色。`line_bg` は変更行全体へうっすら、`emphasis_bg` は行内の
-/// 変更 range だけ濃く敷く。`filler_bg` は相手層にだけ行がある位置の空行で、
-/// 相手層側の色相を暗くしたもの (新層では削除位置 = 赤系、旧層では追加位置 =
-/// 緑系) にして、そこで行が増減したことを示す。
-struct DiffPalette {
-    line_bg: Color,
-    emphasis_bg: Color,
-    filler_bg: Color,
-}
-
-impl DiffPalette {
-    const NEW: Self = Self {
-        line_bg: Color::Rgb {
-            r: 18,
-            g: 52,
-            b: 26,
-        },
-        emphasis_bg: Color::Rgb {
-            r: 34,
-            g: 98,
-            b: 48,
-        },
-        filler_bg: Color::Rgb {
-            r: 44,
-            g: 22,
-            b: 22,
-        },
-    };
-    const OLD: Self = Self {
-        line_bg: Color::Rgb {
-            r: 62,
-            g: 26,
-            b: 26,
-        },
-        emphasis_bg: Color::Rgb {
-            r: 116,
-            g: 44,
-            b: 44,
-        },
-        filler_bg: Color::Rgb {
-            r: 22,
-            g: 42,
-            b: 26,
-        },
-    };
-}
-
 /// diff 表示が使う整列結果と、両層の見出し位置。`old_headings` /
 /// `new_headings` の `line` は `DiffLayers` の写像で整列後の行へ移してあり、
 /// 通常表示の `App::headings` と同じ意味 (画面に出る行の index) で扱える。
@@ -318,6 +282,7 @@ struct FrameState {
 }
 
 struct App {
+    scheme: &'static Scheme,
     path: PathBuf,
     source: String,
     lines: Vec<StyledLine>,
@@ -356,10 +321,18 @@ struct App {
 }
 
 impl App {
-    fn new(path: PathBuf, source: String, width: u16, height: u16, watch: bool) -> Self {
-        let doc = renderer::render_markdown(&source, width as usize);
+    fn new(
+        path: PathBuf,
+        source: String,
+        width: u16,
+        height: u16,
+        watch: bool,
+        scheme: &'static Scheme,
+    ) -> Self {
+        let doc = renderer::render_markdown(&source, width as usize, scheme);
         let snapshot = watch.then(|| source.clone());
         Self {
+            scheme,
             path,
             source,
             lines: doc.lines,
@@ -848,7 +821,7 @@ impl App {
         let Some(snapshot) = &self.snapshot else {
             return;
         };
-        let old_doc = renderer::render_markdown(snapshot, self.width as usize);
+        let old_doc = renderer::render_markdown(snapshot, self.width as usize, self.scheme);
         let layers = diff::compute(&old_doc.lines, &self.lines);
         self.diff = Some(DiffState {
             old_headings: project_headings(&old_doc.headings, &layers.old_map),
@@ -863,8 +836,8 @@ impl App {
         let diff = self.diff.as_ref()?;
         match self.diff_view {
             DiffView::Off => None,
-            DiffView::New => Some((&diff.layers.new_rows, &DiffPalette::NEW)),
-            DiffView::Old => Some((&diff.layers.old_rows, &DiffPalette::OLD)),
+            DiffView::New => Some((&diff.layers.new_rows, &self.scheme.diff_new)),
+            DiffView::Old => Some((&diff.layers.old_rows, &self.scheme.diff_old)),
         }
     }
 
@@ -1012,7 +985,7 @@ impl App {
         if let Some((rows, palette)) = self.active_layer() {
             if let Some(diff_row) = rows.get(line_index) {
                 let (composed, row_bg) =
-                    compose_diff_row(diff_row, palette, &self.query, current_match);
+                    compose_diff_row(diff_row, palette, &self.query, current_match, self.scheme);
                 let visible = slice_line(&composed, self.left, width);
                 draw_line(frame, &visible)?;
                 if let Some(bg) = row_bg {
@@ -1032,7 +1005,8 @@ impl App {
                 }
             }
         } else if let Some(line) = self.lines.get(line_index) {
-            let highlighted = line_with_search_highlight(line, &self.query, current_match);
+            let highlighted =
+                line_with_search_highlight(line, &self.query, current_match, self.scheme);
             let visible = slice_line(&highlighted, self.left, width);
             draw_line(frame, &visible)?;
         }
@@ -1135,7 +1109,7 @@ impl App {
         let blank = StyledLine::styled(
             " ".repeat(width),
             TextStyle {
-                bg: Some(style::STATUS_BG),
+                bg: Some(self.scheme.status_bg),
                 ..TextStyle::normal()
             },
         );
@@ -1170,18 +1144,19 @@ impl App {
             Some((rows, _)) => &rows[line_index].line,
             None => &self.lines[line_index],
         };
-        let tinted = line_with_bg(source, style::STATUS_BG);
+        let tinted = line_with_bg(source, self.scheme.status_bg);
         let highlighted = line_with_search_highlight(
             &tinted,
             &self.query,
             self.current_match_line() == Some(line_index),
+            self.scheme,
         );
         let mut composed = slice_line(&highlighted, self.left, width);
         let pad = width.saturating_sub(display_width(&composed.plain_text()));
         composed.push(
             " ".repeat(pad),
             TextStyle {
-                bg: Some(style::STATUS_BG),
+                bg: Some(self.scheme.status_bg),
                 ..TextStyle::normal()
             },
         );
@@ -1231,7 +1206,7 @@ impl App {
         let blank = StyledLine::styled(
             " ".repeat(width),
             TextStyle {
-                bg: Some(style::STATUS_BG),
+                bg: Some(self.scheme.status_bg),
                 ..TextStyle::normal()
             },
         );
@@ -1279,21 +1254,21 @@ impl App {
         let width = self.width as usize;
         let selected = index == menu.selected;
         let text = TextStyle {
-            fg: Some(style::TEXT),
-            bg: Some(style::STATUS_BG),
+            fg: Some(self.scheme.text),
+            bg: Some(self.scheme.status_bg),
             reverse: selected,
             ..TextStyle::normal()
         };
         let marker = TextStyle {
-            fg: Some(style::GOLD),
+            fg: Some(self.scheme.gold),
             ..text
         };
         let preview = TextStyle {
             // 反転した行で色を落とすと、そこだけ地色が違って見える。
             fg: Some(if selected {
-                style::TEXT
+                self.scheme.text
             } else {
-                style::SUBTEXT
+                self.scheme.subtext
             }),
             ..text
         };
@@ -1390,11 +1365,11 @@ impl App {
     /// 次に読めるまで残り続けるので、手元の入力を隠さないよう検索を優先する。
     fn status_bg(&self) -> Color {
         if matches!(self.mode, Mode::SearchInput(_)) {
-            style::STATUS_BG_SEARCH
+            self.scheme.status_bg_search
         } else if self.read_error.is_some() {
-            style::STATUS_BG_ERROR
+            self.scheme.status_bg_error
         } else {
-            style::STATUS_BG
+            self.scheme.status_bg
         }
     }
 
@@ -1407,7 +1382,7 @@ impl App {
     /// 表示が押し出されることはなく、収まらなかった左ゾーンは `…` 付きで
     /// 切れるので、途中までのバッジをそのままの値と読み違えない。
     fn status_line(&self, width: usize) -> StyledLine {
-        let mut line = truncate_line(&self.status_left(), (width * 2 / 3).max(1));
+        let mut line = truncate_line(&self.status_left(), (width * 2 / 3).max(1), self.scheme);
         let left_width = display_width(&line.plain_text());
         let right = self
             .status_right_forms()
@@ -1433,16 +1408,22 @@ impl App {
 
         if let Mode::SearchInput(input) = &self.mode {
             // 端末カーソルは隠したままなので、入力位置は自前の桁で示す。
-            line.push(format!("/{input}"), TextStyle::chrome_strong(style::TEXT));
-            line.push("▏", TextStyle::chrome(style::TEXT));
+            line.push(
+                format!("/{input}"),
+                TextStyle::chrome_strong(self.scheme.text),
+            );
+            line.push("▏", TextStyle::chrome(self.scheme.text));
             return line;
         }
 
         if matches!(self.mode, Mode::Section(_)) {
             // `q` も `?` も効かない間なので、抜け方と階層の変え方を出す。
             for (key, action) in [("Enter", "go"), ("Esc", "cancel"), ("Tab", "level")] {
-                line.push(key, TextStyle::chrome(style::GOLD));
-                line.push(format!(": {action}"), TextStyle::chrome(style::SUBTEXT));
+                line.push(key, TextStyle::chrome(self.scheme.gold));
+                line.push(
+                    format!(": {action}"),
+                    TextStyle::chrome(self.scheme.subtext),
+                );
                 line.push("  ", TextStyle::normal());
             }
             return line;
@@ -1453,33 +1434,37 @@ impl App {
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("markdown");
-        line.push(filename, TextStyle::chrome_strong(style::TEXT));
+        line.push(filename, TextStyle::chrome_strong(self.scheme.text));
 
         if self.watch {
-            push_badge(&mut line, "● watch", style::GREEN);
+            push_badge(&mut line, "● watch", self.scheme.green);
         }
         match self.diff_view {
             // diff 表示中は snapshot があることが前提なので、snap は畳む。
             // 色は diff 層の色相 (新 = 緑、旧 = 赤) に合わせる。
-            DiffView::New => push_badge(&mut line, "▌diff new", style::GREEN),
-            DiffView::Old => push_badge(&mut line, "▌diff old", style::ROSE),
+            DiffView::New => push_badge(&mut line, "▌diff new", self.scheme.green),
+            DiffView::Old => push_badge(&mut line, "▌diff old", self.scheme.rose),
             DiffView::Off if self.snapshot.is_some() => {
-                push_badge(&mut line, "◆ snap", style::MAUVE)
+                push_badge(&mut line, "◆ snap", self.scheme.mauve)
             }
             DiffView::Off => {}
         }
         if self.left > 0 {
-            push_badge(&mut line, &format!("col {}", self.left + 1), style::SUBTEXT);
+            push_badge(
+                &mut line,
+                &format!("col {}", self.left + 1),
+                self.scheme.subtext,
+            );
         }
         if !self.query.is_empty() {
             let (text, color) = self.search_badge();
             push_badge(&mut line, &text, color);
         }
         if let Some(error) = &self.read_error {
-            push_badge(&mut line, &format!("▲ {error}"), style::ROSE);
+            push_badge(&mut line, &format!("▲ {error}"), self.scheme.rose);
         }
         if let Some(hint) = &self.hint {
-            push_badge(&mut line, hint, style::GOLD);
+            push_badge(&mut line, hint, self.scheme.gold);
         }
 
         line
@@ -1489,12 +1474,12 @@ impl App {
     /// `n`/`N` で現在位置が決まる前は総数だけを出す。
     fn search_badge(&self) -> (String, Color) {
         match (self.matches.len(), self.match_index) {
-            (0, _) => (format!("/{} no match", self.query), style::ROSE),
+            (0, _) => (format!("/{} no match", self.query), self.scheme.rose),
             (total, Some(index)) => (
                 format!("/{} {}/{total}", self.query, index + 1),
-                style::SUBTEXT,
+                self.scheme.subtext,
             ),
-            (total, None) => (format!("/{} {total}", self.query), style::SUBTEXT),
+            (total, None) => (format!("/{} {total}", self.query), self.scheme.subtext),
         }
     }
 
@@ -1510,14 +1495,14 @@ impl App {
         let form = |help: bool, position_shown: bool| {
             let mut line = StyledLine::empty();
             if help {
-                line.push("?:help", TextStyle::chrome(style::GREY));
+                line.push("?:help", TextStyle::chrome(self.scheme.grey));
                 line.push("  ", TextStyle::normal());
             }
             if position_shown {
-                line.push(&position, TextStyle::chrome(style::SUBTEXT));
+                line.push(&position, TextStyle::chrome(self.scheme.subtext));
                 line.push("  ", TextStyle::normal());
             }
-            line.push(&percent, TextStyle::chrome(style::SUBTEXT));
+            line.push(&percent, TextStyle::chrome(self.scheme.subtext));
             line.push(" ", TextStyle::normal());
             line
         };
@@ -1542,11 +1527,11 @@ impl App {
         };
         let (x, y) = ((free_x / 2) as u16, (free_y / 2) as u16);
 
-        let border = TextStyle::chrome(style::GREY);
+        let border = TextStyle::chrome(self.scheme.grey);
         let title = " keys ";
         let mut top = StyledLine::empty();
         top.push("┌─", border);
-        top.push(title, TextStyle::chrome_strong(style::TEXT));
+        top.push(title, TextStyle::chrome_strong(self.scheme.text));
         top.push(
             "─".repeat(inner_width.saturating_sub(1 + display_width(title))),
             border,
@@ -1565,12 +1550,12 @@ impl App {
                 row.push("  ", TextStyle::normal());
                 row.push(
                     format!("{keys:<key_width$}"),
-                    TextStyle::chrome(style::GOLD),
+                    TextStyle::chrome(self.scheme.gold),
                 );
                 row.push("  ", TextStyle::normal());
                 row.push(
                     format!("{action:<action_width$}"),
-                    TextStyle::chrome(style::SUBTEXT),
+                    TextStyle::chrome(self.scheme.subtext),
                 );
                 row.push("  ", TextStyle::normal());
                 row.push("│", border);
@@ -1580,7 +1565,7 @@ impl App {
 
         for (offset, row) in rows.enumerate() {
             queue!(frame, MoveTo(x, y + offset as u16))?;
-            draw_line(frame, &line_with_bg(&row, style::STATUS_BG))?;
+            draw_line(frame, &line_with_bg(&row, self.scheme.status_bg))?;
         }
         Ok(())
     }
@@ -1679,7 +1664,7 @@ impl App {
     /// source または表示幅の変化後に、描画行・整列結果・検索対象を作り直し、
     /// 新しい行数・表示幅から外れたスクロール位置だけを末尾へ戻す。
     fn refresh_render(&mut self) {
-        let doc = renderer::render_markdown(&self.source, self.width as usize);
+        let doc = renderer::render_markdown(&self.source, self.width as usize, self.scheme);
         self.lines = doc.lines;
         self.headings = doc.headings;
         // 一覧が持つ見出し index は作り直した行を指さないので閉じる。
@@ -1966,17 +1951,18 @@ fn compose_diff_row(
     palette: &DiffPalette,
     query: &str,
     current_match: bool,
+    scheme: &Scheme,
 ) -> (StyledLine, Option<Color>) {
     match &row.kind {
         RowKind::Common => (
-            line_with_search_highlight(&row.line, query, current_match),
+            line_with_search_highlight(&row.line, query, current_match, scheme),
             None,
         ),
         RowKind::Changed { emphasis } => {
             let tinted = line_with_bg(&row.line, palette.line_bg);
             let emphasized = line_with_bg_ranges(&tinted, emphasis, palette.emphasis_bg);
             (
-                line_with_search_highlight(&emphasized, query, current_match),
+                line_with_search_highlight(&emphasized, query, current_match, scheme),
                 Some(palette.line_bg),
             )
         }
@@ -2023,12 +2009,12 @@ fn push_badge(line: &mut StyledLine, text: &str, color: Color) {
 }
 
 /// 表示幅 `max` へ収まるよう末尾を落とし、落とした場合だけ `…` を付ける。
-fn truncate_line(line: &StyledLine, max: usize) -> StyledLine {
+fn truncate_line(line: &StyledLine, max: usize, scheme: &Scheme) -> StyledLine {
     if display_width(&line.plain_text()) <= max {
         return line.clone();
     }
     let mut output = slice_line(line, 0, max.saturating_sub(1));
-    output.push("…", TextStyle::chrome(style::SUBTEXT));
+    output.push("…", TextStyle::chrome(scheme.subtext));
     output
 }
 
@@ -2067,7 +2053,14 @@ mod tests {
     }
 
     fn app(source: &str, watch: bool) -> App {
-        App::new(PathBuf::from("notes.md"), source.to_owned(), 80, 24, watch)
+        App::new(
+            PathBuf::from("notes.md"),
+            source.to_owned(),
+            80,
+            24,
+            watch,
+            &Scheme::DARK,
+        )
     }
 
     fn key(code: KeyCode, kind: KeyEventKind, modifiers: KeyModifiers) -> KeyEvent {
@@ -2151,7 +2144,14 @@ mod tests {
     #[test]
     fn reloads_changed_file_and_recovers_after_read_error() {
         let file = TestFile::new("after");
-        let mut app = App::new(file.path.clone(), "before".to_owned(), 80, 24, true);
+        let mut app = App::new(
+            file.path.clone(),
+            "before".to_owned(),
+            80,
+            24,
+            true,
+            &Scheme::DARK,
+        );
 
         assert!(!app.reload_if_changed());
         assert!(app.reload_if_changed());
@@ -2222,7 +2222,14 @@ mod tests {
         let initial = format!("```text\n{code}\n```");
         let final_source = initial.replace('x', "y");
         let file = TestFile::new(&initial);
-        let mut app = App::new(file.path.clone(), initial.clone(), 20, 4, true);
+        let mut app = App::new(
+            file.path.clone(),
+            initial.clone(),
+            20,
+            4,
+            true,
+            &Scheme::DARK,
+        );
         app.top = 10;
         app.left = 5;
 
@@ -2244,7 +2251,14 @@ mod tests {
     #[test]
     fn disabled_watch_does_not_read_and_status_reports_each_state() {
         let file = TestFile::new("on disk");
-        let mut app = App::new(file.path.clone(), "in memory".to_owned(), 80, 24, false);
+        let mut app = App::new(
+            file.path.clone(),
+            "in memory".to_owned(),
+            80,
+            24,
+            false,
+            &Scheme::DARK,
+        );
 
         assert!(!app.reload_if_changed());
         assert_eq!(app.source, "in memory");
@@ -2258,7 +2272,7 @@ mod tests {
             first_seen: Instant::now(),
         });
         assert!(app.status_line(80).plain_text().contains("▲ read failed"));
-        assert_eq!(app.status_bg(), style::STATUS_BG_ERROR);
+        assert_eq!(app.status_bg(), Scheme::DARK.status_bg_error);
 
         app.handle_key(press(KeyCode::Char('w')));
         assert!(!app.watch);
@@ -2349,7 +2363,14 @@ mod tests {
     #[test]
     fn manual_reload_applies_immediately_and_reports_errors() {
         let file = TestFile::new("after");
-        let mut app = App::new(file.path.clone(), "before".to_owned(), 80, 24, false);
+        let mut app = App::new(
+            file.path.clone(),
+            "before".to_owned(),
+            80,
+            24,
+            false,
+            &Scheme::DARK,
+        );
         app.handle_key(press(KeyCode::Char('s')));
 
         app.handle_key(press(KeyCode::Char('r')));
@@ -2371,7 +2392,14 @@ mod tests {
     #[test]
     fn manual_reload_bypasses_stability_wait() {
         let file = TestFile::new("initial");
-        let mut app = App::new(file.path.clone(), "initial".to_owned(), 80, 24, true);
+        let mut app = App::new(
+            file.path.clone(),
+            "initial".to_owned(),
+            80,
+            24,
+            true,
+            &Scheme::DARK,
+        );
         app.pending_source = Some(PendingSource {
             source: "half written".to_owned(),
             first_seen: Instant::now(),
@@ -2442,7 +2470,7 @@ mod tests {
         assert!(
             line.spans
                 .iter()
-                .any(|span| span.style.bg == TextStyle::search().bg)
+                .any(|span| span.style.bg == Scheme::DARK.search().bg)
         );
     }
 
