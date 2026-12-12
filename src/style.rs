@@ -394,18 +394,24 @@ impl StyledLine {
         }
     }
 
-    pub(crate) fn push(&mut self, text: impl Into<String>, style: TextStyle) {
-        let text = text.into();
-        if text.is_empty() {
+    pub(crate) fn push(&mut self, text: impl AsRef<str> + Into<String>, style: TextStyle) {
+        if text.as_ref().is_empty() {
             return;
         }
         if let Some(last) = self.spans.last_mut()
             && last.style == style
         {
-            last.text.push_str(&text);
+            last.text.push_str(text.as_ref());
             return;
         }
         self.spans.push(StyledSpan::new(text, style));
+    }
+
+    pub(crate) fn width(&self) -> usize {
+        self.spans
+            .iter()
+            .map(|span| display_width(&span.text))
+            .sum()
     }
 
     pub(crate) fn plain_text(&self) -> String {
@@ -413,71 +419,69 @@ impl StyledLine {
     }
 }
 
-pub(crate) fn wrap_lines(lines: &[StyledLine], width: usize) -> Vec<StyledLine> {
+pub(crate) fn wrap_line(line: StyledLine, width: usize) -> impl Iterator<Item = StyledLine> {
     let width = width.max(1);
     let mut wrapped = Vec::new();
-
-    for line in lines {
-        if line.spans.is_empty() {
-            wrapped.push(StyledLine::empty());
-            continue;
-        }
-
-        let mut current = StyledLine::empty();
-        let mut current_width = 0usize;
-
-        for span in &line.spans {
-            for ch in span.text.chars() {
-                let ch_width = char_width(ch);
-                if current_width > 0 && current_width + ch_width > width {
+    let mut current = StyledLine::empty();
+    let mut column = 0;
+    if line.width() <= width {
+        current = line;
+    } else {
+        for span in line.spans {
+            let mut start = 0;
+            for (i, ch) in span.text.char_indices() {
+                let size = char_width(ch);
+                if column > 0 && column + size > width {
+                    current.push(&span.text[start..i], span.style);
                     wrapped.push(current);
                     current = StyledLine::empty();
-                    current_width = 0;
+                    start = i;
+                    column = 0;
                 }
-
-                current.push(ch.to_string(), span.style);
-                current_width += ch_width;
+                column += size;
             }
+            current.push(&span.text[start..], span.style);
         }
-
-        wrapped.push(current);
     }
-
-    wrapped
+    wrapped.into_iter().chain(std::iter::once(current))
 }
 
 pub(crate) fn slice_line(line: &StyledLine, left: usize, width: usize) -> StyledLine {
     if width == 0 {
         return StyledLine::empty();
     }
-
     let right = left.saturating_add(width);
     let mut output = StyledLine::empty();
-    let mut column = 0usize;
-
+    let mut column = 0;
     for span in &line.spans {
-        for ch in span.text.chars() {
-            let next_column = column + char_width(ch);
-
-            if next_column <= left {
-                column = next_column;
-                continue;
+        if column >= right {
+            break;
+        }
+        if span.text.is_ascii() {
+            let start = left.saturating_sub(column);
+            let end = (right - column).min(span.text.len());
+            if start < end {
+                output.push(&span.text[start..end], span.style);
             }
-            if column >= right {
+            column += span.text.len();
+            continue;
+        }
+        let mut start = 0;
+        for (i, ch) in span.text.char_indices() {
+            let next = column + char_width(ch);
+            if column < left {
+                start = i + ch.len_utf8();
+                if next > left {
+                    output.push(" ".repeat(next - left), span.style);
+                }
+            } else if next > right {
+                output.push(&span.text[start..i], span.style);
                 return output;
             }
-            if column < left {
-                // 左端で半分切れた全角文字は、見えている 1 桁を空白で埋める。
-                // 捨てるだけだと、その行の後ろの文字がすべて 1 桁左へずれる。
-                output.push(" ".repeat(next_column - left), span.style);
-            } else if next_column <= right {
-                output.push(ch.to_string(), span.style);
-            }
-
-            column = next_column;
+            column = next;
         }
+        output.push(&span.text[start..], span.style);
     }
-
     output
 }
 
@@ -486,7 +490,11 @@ pub(crate) fn char_width(ch: char) -> usize {
 }
 
 pub(crate) fn display_width(text: &str) -> usize {
-    text.chars().map(char_width).sum()
+    if text.is_ascii() {
+        text.len()
+    } else {
+        text.chars().map(char_width).sum()
+    }
 }
 
 /// `query` に一致する範囲を塗り直した行を返す。`current` は、その行が `n`/`N`
@@ -567,16 +575,20 @@ fn line_with_style_overlay(
 
     let mut output = StyledLine::empty();
     let mut offset = 0usize;
+    let mut remaining = ranges;
 
     for span in &line.spans {
         let span_start = offset;
         let span_end = span_start + span.text.len();
         let mut cursor = 0usize;
 
-        for range in ranges
-            .iter()
-            .filter(|range| range.start < span_end && range.end > span_start)
+        while remaining
+            .first()
+            .is_some_and(|range| range.end <= span_start)
         {
+            remaining = &remaining[1..];
+        }
+        for range in remaining.iter().take_while(|range| range.start < span_end) {
             let start = range.start.saturating_sub(span_start).min(span.text.len());
             let end = range.end.saturating_sub(span_start).min(span.text.len());
             if !span.text.is_char_boundary(start) || !span.text.is_char_boundary(end) {
@@ -625,6 +637,47 @@ fn find_match_ranges(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sliced_spans_match_individual_display_cells() {
+        let mut line = StyledLine::styled("aあb", Scheme::DARK.code());
+        line.push("abc", Scheme::DARK.marker());
+        line.push("いc🎵", TextStyle::normal());
+        for left in 0..=line.width() + 1 {
+            for width in 0..=line.width() + 1 {
+                let mut expected = StyledLine::empty();
+                let mut column = 0;
+                for span in &line.spans {
+                    for ch in span.text.chars() {
+                        let end = column + char_width(ch);
+                        if width > 0 && column < left && left < end {
+                            expected.push(" ", span.style);
+                        } else if column >= left && end <= left + width {
+                            expected.push(ch.to_string(), span.style);
+                        }
+                        column = end;
+                    }
+                }
+                assert_eq!(slice_line(&line, left, width), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn wrapping_preserves_styles_and_wide_characters() {
+        let mut line = StyledLine::styled("abcdあ", Scheme::DARK.code());
+        line.push("い12", Scheme::DARK.marker());
+        for width in 0..=line.width() + 1 {
+            let mut restored = StyledLine::empty();
+            for row in wrap_line(line.clone(), width) {
+                assert!(row.width() <= width.max(1) || row.plain_text().chars().count() == 1);
+                for span in row.spans {
+                    restored.push(span.text, span.style);
+                }
+            }
+            assert_eq!(restored, line);
+        }
+    }
 
     #[test]
     fn wide_char_cut_by_the_left_edge_leaves_a_blank() {

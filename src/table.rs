@@ -221,7 +221,7 @@ fn effective_column_widths(target_widths: &[usize], rows: &[WrappedRow]) -> Vec<
     for row in rows {
         for (cell_index, cell_lines) in row.cells.iter().enumerate() {
             for line in cell_lines {
-                widths[cell_index] = widths[cell_index].max(display_width(&line.plain_text()));
+                widths[cell_index] = widths[cell_index].max(line.width());
             }
         }
     }
@@ -270,77 +270,36 @@ fn wrap_cell(cell: &str, width: usize, base_style: TextStyle, scheme: &Scheme) -
     wrap_cell_line(&inline, width.max(1))
 }
 
-#[derive(Clone, Debug)]
-struct TextUnit {
-    text: String,
-    style: TextStyle,
-    width: usize,
-}
-
 fn wrap_cell_line(line: &StyledLine, width: usize) -> Vec<StyledLine> {
     let mut lines = Vec::new();
-    let mut current = Vec::<TextUnit>::new();
-    let mut current_width = 0usize;
-
-    for unit in line_units(line) {
-        if current_width > 0 && current_width + unit.width > width {
-            if !current.is_empty() {
-                lines.push(units_to_line(current));
-            }
-
-            current = Vec::new();
-            current_width = 0;
-        }
-
-        if current.is_empty() && unit.text.chars().all(char::is_whitespace) {
-            continue;
-        }
-
-        current_width += unit.width;
-        current.push(unit);
-    }
-
-    if current.is_empty() {
-        lines.push(StyledLine::empty());
-    } else {
-        lines.push(units_to_line(current));
-    }
-
-    lines
-}
-
-fn line_units(line: &StyledLine) -> Vec<TextUnit> {
-    let mut units = Vec::new();
-
+    let mut current = StyledLine::empty();
+    let mut column = 0;
     for span in &line.spans {
-        let mut chars = span.text.chars().peekable();
-        while let Some(ch) = chars.next() {
-            let mut text = String::new();
-            text.push(ch);
-
+        let mut chars = span.text.char_indices().peekable();
+        while let Some((start, ch)) = chars.next() {
             if english_word_char(ch) {
-                while chars.peek().is_some_and(|next| english_word_char(*next)) {
-                    text.push(chars.next().expect("peeked char exists"));
-                }
+                while chars
+                    .next_if(|&(_, next)| english_word_char(next))
+                    .is_some()
+                {}
             }
-
-            units.push(TextUnit {
-                width: display_width(&text),
-                text,
-                style: span.style,
-            });
+            let end = chars.peek().map_or(span.text.len(), |&(i, _)| i);
+            let unit = &span.text[start..end];
+            let size = display_width(unit);
+            if column > 0 && column + size > width {
+                lines.push(current);
+                current = StyledLine::empty();
+                column = 0;
+            }
+            if column == 0 && ch.is_whitespace() {
+                continue;
+            }
+            current.push(unit, span.style);
+            column += size;
         }
     }
-
-    units
-}
-
-fn units_to_line(units: Vec<TextUnit>) -> StyledLine {
-    let mut line = StyledLine::empty();
-    for unit in units {
-        line.push(unit.text, unit.style);
-    }
-    line
+    lines.push(current);
+    lines
 }
 
 fn english_word_char(ch: char) -> bool {
@@ -353,7 +312,7 @@ fn align_line(
     align: Align,
     fill_style: TextStyle,
 ) -> StyledLine {
-    let text_width = display_width(&line.plain_text());
+    let text_width = line.width();
     if text_width >= width {
         return line;
     }

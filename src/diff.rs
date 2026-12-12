@@ -10,7 +10,7 @@ use std::ops::Range;
 use similar::{Algorithm, DiffOp, capture_diff_slices};
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::style::StyledLine;
+use crate::{renderer::RenderedLine, style::StyledLine};
 
 /// 整列済みの両層。`old_rows` と `new_rows` は常に同じ長さで、同じ index が
 /// 画面上の同じ行位置に対応する。
@@ -27,7 +27,7 @@ pub(crate) struct DiffLayers {
 
 pub(crate) struct DiffRow {
     /// 表示する行。Filler では空行。
-    pub(crate) line: StyledLine,
+    pub(crate) line: RenderedLine,
     pub(crate) kind: RowKind,
 }
 
@@ -45,16 +45,16 @@ pub(crate) enum RowKind {
 ///
 /// 両入力は同じ表示幅でレンダリングされている前提。行の同一性は plain text
 /// のみで判定するため、スタイルだけが違う行は Common になる。
-pub(crate) fn compute(old_lines: &[StyledLine], new_lines: &[StyledLine]) -> DiffLayers {
-    let old_texts: Vec<String> = old_lines.iter().map(StyledLine::plain_text).collect();
-    let new_texts: Vec<String> = new_lines.iter().map(StyledLine::plain_text).collect();
+pub(crate) fn compute(old_lines: &[RenderedLine], new_lines: &[RenderedLine]) -> DiffLayers {
+    let old_texts: Vec<_> = old_lines.iter().map(RenderedLine::plain_text).collect();
+    let new_texts: Vec<_> = new_lines.iter().map(RenderedLine::plain_text).collect();
     let operations = capture_diff_slices(Algorithm::Patience, &old_texts, &new_texts);
 
     let mut layers = DiffLayers {
-        old_rows: Vec::new(),
-        new_rows: Vec::new(),
-        old_map: Vec::new(),
-        new_map: Vec::new(),
+        old_rows: Vec::with_capacity(old_lines.len()),
+        new_rows: Vec::with_capacity(new_lines.len()),
+        old_map: Vec::with_capacity(old_lines.len()),
+        new_map: Vec::with_capacity(new_lines.len()),
     };
 
     for operation in operations {
@@ -135,7 +135,7 @@ impl DiffLayers {
         self.push(old, new);
     }
 
-    fn push_removed(&mut self, lines: &[StyledLine]) {
+    fn push_removed(&mut self, lines: &[RenderedLine]) {
         for line in lines {
             self.old_map.push(self.old_rows.len());
             self.push(
@@ -146,19 +146,19 @@ impl DiffLayers {
                     },
                 },
                 DiffRow {
-                    line: StyledLine::empty(),
+                    line: RenderedLine::Text(StyledLine::empty()),
                     kind: RowKind::Filler,
                 },
             );
         }
     }
 
-    fn push_added(&mut self, lines: &[StyledLine]) {
+    fn push_added(&mut self, lines: &[RenderedLine]) {
         for line in lines {
             self.new_map.push(self.new_rows.len());
             self.push(
                 DiffRow {
-                    line: StyledLine::empty(),
+                    line: RenderedLine::Text(StyledLine::empty()),
                     kind: RowKind::Filler,
                 },
                 DiffRow {
@@ -304,10 +304,10 @@ mod tests {
     use super::*;
     use crate::style::TextStyle;
 
-    fn plain(lines: &[&str]) -> Vec<StyledLine> {
+    fn plain(lines: &[&str]) -> Vec<RenderedLine> {
         lines
             .iter()
-            .map(|line| StyledLine::styled(*line, TextStyle::normal()))
+            .map(|line| RenderedLine::Text(StyledLine::styled(*line, TextStyle::normal())))
             .collect()
     }
 

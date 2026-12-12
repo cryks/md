@@ -9,6 +9,7 @@
 //! 描画だけを担う。
 
 use std::{
+    cell::OnceCell,
     cmp::Ordering,
     fs,
     io::{self, Write},
@@ -36,8 +37,7 @@ use crossterm::{
 use crate::{
     color_mode,
     diff::{self, DiffLayers, DiffRow, RowKind},
-    renderer,
-    renderer::Heading,
+    renderer::{Heading, MarkdownRenderer, RenderedLine},
     style::{
         DiffPalette, Scheme, StyledLine, TextStyle, display_width, line_with_bg,
         line_with_bg_ranges, line_with_search_highlight, slice_line,
@@ -96,6 +96,7 @@ pub(crate) fn run(
     let mut app = App::new(path, source, width, height, watch, scheme);
     app.draw(terminal.writer())?;
     let mut last_watch_check = Instant::now();
+    let mut idle = false;
 
     loop {
         let mut should_draw = false;
@@ -105,7 +106,20 @@ pub(crate) fn run(
         } else {
             WATCH_POLL_INTERVAL
         };
-        if event::poll(poll_timeout)? {
+        // 連続入力には先読みを挟まず、入力が途切れたら構文状態を 1 区間ずつ進める。
+        let timeout = if app.renderer.code.has_pending() {
+            poll_timeout.min(if idle {
+                Duration::ZERO
+            } else {
+                Duration::from_millis(1)
+            })
+        } else {
+            poll_timeout
+        };
+        idle = !event::poll(timeout)?;
+        if idle {
+            app.renderer.code.prefetch();
+        } else {
             match event::read()? {
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
                     if app.handle_key(key) {
@@ -245,6 +259,7 @@ enum DiffView {
 /// 通常表示の `App::headings` と同じ意味 (画面に出る行の index) で扱える。
 struct DiffState {
     layers: DiffLayers,
+    old_widest: OnceCell<usize>,
     old_headings: Vec<Heading>,
     new_headings: Vec<Heading>,
 }
@@ -285,7 +300,9 @@ struct App {
     scheme: &'static Scheme,
     path: PathBuf,
     source: String,
-    lines: Vec<StyledLine>,
+    renderer: MarkdownRenderer,
+    lines: Vec<RenderedLine>,
+    widest: OnceCell<usize>,
     /// `lines` 内の h1-h3 の位置。sticky 表示の計算だけが読み、`lines` と
     /// 同時に作り直す。
     headings: Vec<Heading>,
@@ -329,13 +346,16 @@ impl App {
         watch: bool,
         scheme: &'static Scheme,
     ) -> Self {
-        let doc = renderer::render_markdown(&source, width as usize, scheme);
+        let mut renderer = MarkdownRenderer::new(scheme);
+        let doc = renderer.render(&source, width as usize);
         let snapshot = watch.then(|| source.clone());
         Self {
             scheme,
             path,
             source,
+            renderer,
             lines: doc.lines,
+            widest: OnceCell::new(),
             headings: doc.headings,
             width,
             height,
@@ -358,9 +378,13 @@ impl App {
     }
 
     fn resize(&mut self, width: u16, height: u16) {
-        self.width = width;
         self.height = height;
-        self.refresh_render();
+        if self.width != width {
+            self.width = width;
+            self.refresh_render();
+        } else {
+            self.reset_viewport();
+        }
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> bool {
@@ -821,10 +845,16 @@ impl App {
         let Some(snapshot) = &self.snapshot else {
             return;
         };
-        let old_doc = renderer::render_markdown(snapshot, self.width as usize, self.scheme);
-        let layers = diff::compute(&old_doc.lines, &self.lines);
+        let old_doc =
+            (snapshot != &self.source).then(|| self.renderer.render(snapshot, self.width as usize));
+        let (old_lines, old_headings) = match &old_doc {
+            Some(doc) => (&doc.lines, &doc.headings),
+            None => (&self.lines, &self.headings),
+        };
+        let layers = diff::compute(old_lines, &self.lines);
         self.diff = Some(DiffState {
-            old_headings: project_headings(&old_doc.headings, &layers.old_map),
+            old_widest: OnceCell::new(),
+            old_headings: project_headings(old_headings, &layers.old_map),
             new_headings: project_headings(&self.headings, &layers.new_map),
             layers,
         });
@@ -991,7 +1021,7 @@ impl App {
                 if let Some(bg) = row_bg {
                     // 変更行と filler は行末まで背景を敷き、行の増減が起きた
                     // 位置をブリンク時に面で追えるようにする。
-                    let pad = width.saturating_sub(display_width(&visible.plain_text()));
+                    let pad = width.saturating_sub(visible.width());
                     if pad > 0 {
                         let filler = StyledLine::styled(
                             " ".repeat(pad),
@@ -1005,9 +1035,14 @@ impl App {
                 }
             }
         } else if let Some(line) = self.lines.get(line_index) {
-            let highlighted =
-                line_with_search_highlight(line, &self.query, current_match, self.scheme);
-            let visible = slice_line(&highlighted, self.left, width);
+            let line = line.styled();
+            let visible = if self.query.is_empty() {
+                slice_line(line, self.left, width)
+            } else {
+                let highlighted =
+                    line_with_search_highlight(line, &self.query, current_match, self.scheme);
+                slice_line(&highlighted, self.left, width)
+            };
             draw_line(frame, &visible)?;
         }
 
@@ -1065,8 +1100,8 @@ impl App {
             self.top + row
         };
         self.active_headings()
-            .iter()
-            .position(|heading| heading.line == line)
+            .binary_search_by_key(&line, |heading| heading.line)
+            .ok()
     }
 
     /// sticky に出せる見出しの上限。本文が半分以上隠れる端末では、いま読んで
@@ -1144,7 +1179,7 @@ impl App {
             Some((rows, _)) => &rows[line_index].line,
             None => &self.lines[line_index],
         };
-        let tinted = line_with_bg(source, self.scheme.status_bg);
+        let tinted = line_with_bg(source.styled(), self.scheme.status_bg);
         let highlighted = line_with_search_highlight(
             &tinted,
             &self.query,
@@ -1152,7 +1187,7 @@ impl App {
             self.scheme,
         );
         let mut composed = slice_line(&highlighted, self.left, width);
-        let pad = width.saturating_sub(display_width(&composed.plain_text()));
+        let pad = width.saturating_sub(composed.width());
         composed.push(
             " ".repeat(pad),
             TextStyle {
@@ -1287,7 +1322,7 @@ impl App {
 
         let heading = &self.active_headings()[menu.items[index]];
         let title = slice_line(&StyledLine::styled(&heading.text, text), 0, title_width);
-        let used = display_width(&title.plain_text());
+        let used = title.width();
         for span in title.spans {
             line.push(span.text, span.style);
         }
@@ -1298,7 +1333,7 @@ impl App {
         line.push(self.section_preview(menu.items[index], budget), preview);
 
         let mut visible = slice_line(&line, 0, width);
-        let pad = width.saturating_sub(display_width(&visible.plain_text()));
+        let pad = width.saturating_sub(visible.width());
         visible.push(" ".repeat(pad), text);
         visible
     }
@@ -1329,7 +1364,10 @@ impl App {
         for line in start..end {
             // 見出し行は飛ばす。右へ伸びる罫線が付いているので、つなぐと帯が
             // 罫線で埋まる。
-            if headings.iter().any(|heading| heading.line == line) {
+            if headings
+                .binary_search_by_key(&line, |heading| heading.line)
+                .is_ok()
+            {
                 continue;
             }
 
@@ -1383,16 +1421,16 @@ impl App {
     /// 切れるので、途中までのバッジをそのままの値と読み違えない。
     fn status_line(&self, width: usize) -> StyledLine {
         let mut line = truncate_line(&self.status_left(), (width * 2 / 3).max(1), self.scheme);
-        let left_width = display_width(&line.plain_text());
+        let left_width = line.width();
         let right = self
             .status_right_forms()
             .into_iter()
-            .find(|form| left_width + STATUS_GAP + display_width(&form.plain_text()) <= width)
+            .find(|form| left_width + STATUS_GAP + form.width() <= width)
             .unwrap_or_else(StyledLine::empty);
 
         let gap = width
             .saturating_sub(left_width)
-            .saturating_sub(display_width(&right.plain_text()));
+            .saturating_sub(right.width());
         line.push(" ".repeat(gap), TextStyle::normal());
         for span in right.spans {
             line.push(span.text, span.style);
@@ -1664,17 +1702,21 @@ impl App {
     /// source または表示幅の変化後に、描画行・整列結果・検索対象を作り直し、
     /// 新しい行数・表示幅から外れたスクロール位置だけを末尾へ戻す。
     fn refresh_render(&mut self) {
-        let doc = renderer::render_markdown(&self.source, self.width as usize, self.scheme);
+        let doc = self.renderer.render(&self.source, self.width as usize);
         self.lines = doc.lines;
+        self.widest.take();
         self.headings = doc.headings;
-        // 一覧が持つ見出し index は作り直した行を指さないので閉じる。
-        if matches!(self.mode, Mode::Section(_)) {
-            self.mode = Mode::Normal;
-        }
         self.render_gen += 1;
         self.diff = None;
         if self.diff_view != DiffView::Off {
             self.ensure_diff();
+        }
+        self.reset_viewport();
+    }
+
+    fn reset_viewport(&mut self) {
+        if matches!(self.mode, Mode::Section(_)) {
+            self.mode = Mode::Normal;
         }
         self.rebuild_matches();
         self.clamp_top();
@@ -1695,7 +1737,8 @@ impl App {
     }
 
     fn scroll_columns(&mut self, delta: isize) {
-        self.left = self.left.saturating_add_signed(delta).min(self.max_left());
+        self.left = self.left.saturating_add_signed(delta);
+        self.clamp_left();
     }
 
     fn large_column_scroll(&self) -> usize {
@@ -1716,25 +1759,30 @@ impl App {
     }
 
     fn max_left(&self) -> usize {
-        let width = self.width as usize;
-        let overflow = |text: String| display_width(&text).saturating_sub(width);
-        match self.active_layer() {
-            Some((rows, _)) => rows
-                .iter()
-                .map(|row| overflow(row.line.plain_text()))
-                .max()
-                .unwrap_or(0),
-            None => self
-                .lines
-                .iter()
-                .map(|line| overflow(line.plain_text()))
-                .max()
-                .unwrap_or(0),
-        }
+        let widest = match (&self.diff, self.diff_view) {
+            (Some(diff), DiffView::Old) => diff.old_widest.get_or_init(|| {
+                diff.layers
+                    .old_rows
+                    .iter()
+                    .map(|row| row.line.width())
+                    .max()
+                    .unwrap_or(0)
+            }),
+            _ => self.widest.get_or_init(|| {
+                self.lines
+                    .iter()
+                    .map(RenderedLine::width)
+                    .max()
+                    .unwrap_or(0)
+            }),
+        };
+        widest.saturating_sub(self.width as usize)
     }
 
     fn clamp_left(&mut self) {
-        self.left = self.left.min(self.max_left());
+        if self.left != 0 {
+            self.left = self.left.min(self.max_left());
+        }
     }
 
     /// 表示中の行リスト (diff 表示中はその層、通常は描画行) から検索マッチを
@@ -1747,24 +1795,16 @@ impl App {
             return;
         }
 
-        let matched =
-            |(index, text): (usize, String)| text.to_lowercase().contains(&query).then_some(index);
-        let matches = match self.active_layer() {
-            Some((rows, _)) => rows
-                .iter()
-                .map(|row| row.line.plain_text())
-                .enumerate()
-                .filter_map(matched)
-                .collect(),
-            None => self
-                .lines
-                .iter()
-                .map(StyledLine::plain_text)
-                .enumerate()
-                .filter_map(matched)
-                .collect(),
-        };
-        self.matches = matches;
+        let layer = self.active_layer();
+        self.matches = (0..self.line_count())
+            .filter(|&index| {
+                let line = match layer {
+                    Some((rows, _)) => &rows[index].line,
+                    None => &self.lines[index],
+                };
+                line.plain_text().to_lowercase().contains(&query)
+            })
+            .collect();
         self.match_index = None;
     }
 
@@ -1848,19 +1888,12 @@ fn sticky_area_height(count: usize) -> usize {
 /// 落とす。`max_count` を超える分は浅い方から削る。
 fn sticky_chain(headings: &[Heading], top: usize, max_count: usize) -> Vec<usize> {
     let chain_above = |boundary: usize| {
-        let mut chain: Vec<usize> = Vec::new();
-        for (index, heading) in headings.iter().enumerate() {
-            if heading.line >= boundary {
-                break;
-            }
-            while chain
-                .last()
-                .is_some_and(|last| headings[*last].level >= heading.level)
-            {
-                chain.pop();
-            }
-            chain.push(index);
-        }
+        let end = headings.partition_point(|heading| heading.line < boundary);
+        let Some(index) = end.checked_sub(1) else {
+            return Vec::new();
+        };
+        let mut chain = ancestors(headings, index);
+        chain.push(index);
         chain.drain(..chain.len().saturating_sub(max_count));
         chain
     };
@@ -1918,16 +1951,13 @@ fn siblings(headings: &[Heading], index: usize) -> Vec<usize> {
     items
 }
 
-/// `index` の見出しの祖先を浅い順に返す。手前へさかのぼりながら、それまでに
-/// 見たどれよりも浅い見出しだけを拾う。
+/// `index` の見出しの祖先を浅い順に返す。
 fn ancestors(headings: &[Heading], index: usize) -> Vec<usize> {
     let mut chain = Vec::new();
-    let mut level = headings[index].level;
-    for candidate in (0..index).rev() {
-        if headings[candidate].level < level {
-            level = headings[candidate].level;
-            chain.push(candidate);
-        }
+    let mut parent = headings[index].parent;
+    while let Some(index) = parent {
+        chain.push(index);
+        parent = headings[index].parent;
     }
     chain.reverse();
     chain
@@ -1955,11 +1985,11 @@ fn compose_diff_row(
 ) -> (StyledLine, Option<Color>) {
     match &row.kind {
         RowKind::Common => (
-            line_with_search_highlight(&row.line, query, current_match, scheme),
+            line_with_search_highlight(row.line.styled(), query, current_match, scheme),
             None,
         ),
         RowKind::Changed { emphasis } => {
-            let tinted = line_with_bg(&row.line, palette.line_bg);
+            let tinted = line_with_bg(row.line.styled(), palette.line_bg);
             let emphasized = line_with_bg_ranges(&tinted, emphasis, palette.emphasis_bg);
             (
                 line_with_search_highlight(&emphasized, query, current_match, scheme),
@@ -2010,7 +2040,7 @@ fn push_badge(line: &mut StyledLine, text: &str, color: Color) {
 
 /// 表示幅 `max` へ収まるよう末尾を落とし、落とした場合だけ `…` を付ける。
 fn truncate_line(line: &StyledLine, max: usize, scheme: &Scheme) -> StyledLine {
-    if display_width(&line.plain_text()) <= max {
+    if line.width() <= max {
         return line.clone();
     }
     let mut output = slice_line(line, 0, max.saturating_sub(1));
@@ -2164,7 +2194,7 @@ mod tests {
         let rendered = app
             .lines
             .iter()
-            .map(StyledLine::plain_text)
+            .map(|line| line.plain_text().into_owned())
             .collect::<Vec<_>>();
         fs::remove_file(&file.path).unwrap();
         assert!(app.reload_if_changed());
@@ -2176,7 +2206,7 @@ mod tests {
         assert_eq!(
             app.lines
                 .iter()
-                .map(StyledLine::plain_text)
+                .map(|line| line.plain_text().into_owned())
                 .collect::<Vec<_>>(),
             rendered
         );
@@ -2190,6 +2220,27 @@ mod tests {
         assert!(!app.reload_if_changed());
         assert!(app.reload_if_changed());
         assert_eq!(app.source, "recovered");
+    }
+
+    #[test]
+    fn width_cache_follows_the_visible_layer_and_layout() {
+        let source = |n| format!("```text\n{}\n```", "あ".repeat(n));
+        let mut app = app(&source(60), true);
+        app.render_frame().unwrap();
+        assert!(app.widest.get().is_none());
+        assert_eq!(app.max_left(), 40);
+        app.replace_source(source(50));
+        assert_eq!(app.max_left(), 20);
+        app.advance_diff_view();
+        assert_eq!(app.max_left(), 20);
+        app.advance_diff_view();
+        assert_eq!(app.max_left(), 40);
+        app.scroll_columns(35);
+        app.resize(100, 24);
+        assert_eq!(app.left, 20);
+        app.advance_diff_view();
+        assert_eq!(app.left, 0);
+        assert_eq!(app.max_left(), 0);
     }
 
     #[test]
@@ -2725,6 +2776,7 @@ mod tests {
                 Some((rows, _)) => rows[line].line.plain_text(),
                 None => app.lines[line].plain_text(),
             })
+            .map(|text| text.into_owned())
             .collect()
     }
 
