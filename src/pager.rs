@@ -1006,48 +1006,48 @@ impl App {
     /// 本文 1 行を画面の `row` 行目へ塗る。表示する行が無い位置は行クリア
     /// だけになり、前フレームの内容が残らない。
     fn draw_body_row(&self, frame: &mut Vec<u8>, row: usize) -> Result<()> {
-        let line_index = self.top + row;
-        let width = self.width as usize;
         queue!(frame, MoveTo(0, row as u16))?;
+        if let Some(line) = self.body_line(self.top + row) {
+            draw_line(frame, &line)?;
+            // カーソルが最終列に残る端末では、行末消去で最後の文字まで消える。
+            if line.width() == self.width as usize {
+                return Ok(());
+            }
+        }
+        queue!(frame, Clear(ClearType::UntilNewLine))?;
+        Ok(())
+    }
 
+    fn body_line(&self, line_index: usize) -> Option<StyledLine> {
+        let width = self.width as usize;
         let current_match = self.current_match_line() == Some(line_index);
 
         if let Some((rows, palette)) = self.active_layer() {
-            if let Some(diff_row) = rows.get(line_index) {
-                let (composed, row_bg) =
-                    compose_diff_row(diff_row, palette, &self.query, current_match, self.scheme);
-                let visible = slice_line(&composed, self.left, width);
-                draw_line(frame, &visible)?;
-                if let Some(bg) = row_bg {
-                    // 変更行と filler は行末まで背景を敷き、行の増減が起きた
-                    // 位置をブリンク時に面で追えるようにする。
-                    let pad = width.saturating_sub(visible.width());
-                    if pad > 0 {
-                        let filler = StyledLine::styled(
-                            " ".repeat(pad),
-                            TextStyle {
-                                bg: Some(bg),
-                                ..TextStyle::normal()
-                            },
-                        );
-                        draw_line(frame, &filler)?;
-                    }
-                }
+            let diff_row = rows.get(line_index)?;
+            let (composed, row_bg) =
+                compose_diff_row(diff_row, palette, &self.query, current_match, self.scheme);
+            let mut visible = slice_line(&composed, self.left, width);
+            if let Some(bg) = row_bg {
+                // 変更行と filler は行末まで背景を敷き、行の増減が起きた
+                // 位置をブリンク時に面で追えるようにする。
+                let pad = width.saturating_sub(visible.width());
+                visible.push(
+                    " ".repeat(pad),
+                    TextStyle {
+                        bg: Some(bg),
+                        ..TextStyle::normal()
+                    },
+                );
             }
-        } else if let Some(line) = self.lines.get(line_index) {
-            let line = line.styled();
-            let visible = if self.query.is_empty() {
-                slice_line(line, self.left, width)
-            } else {
-                let highlighted =
-                    line_with_search_highlight(line, &self.query, current_match, self.scheme);
-                slice_line(&highlighted, self.left, width)
-            };
-            draw_line(frame, &visible)?;
+            return Some(visible);
         }
 
-        queue!(frame, Clear(ClearType::UntilNewLine))?;
-        Ok(())
+        let line = self.lines.get(line_index)?.styled();
+        if self.query.is_empty() {
+            return Some(slice_line(line, self.left, width));
+        }
+        let highlighted = line_with_search_highlight(line, &self.query, current_match, self.scheme);
+        Some(slice_line(&highlighted, self.left, width))
     }
 
     /// sticky 表示する見出しの行 index を h1 側から返す。diff 表示中は表示層
@@ -2651,6 +2651,17 @@ mod tests {
 
     fn bytes_contain(frame: &[u8], needle: &[u8]) -> bool {
         frame.windows(needle.len()).any(|window| window == needle)
+    }
+
+    #[test]
+    fn clears_only_unused_columns_of_wrapped_rows() {
+        for (source, clear_tail) in [("abcde", false), ("あいう", false), ("aあい", true)] {
+            let mut app = app(source, false);
+            app.resize(4, 2);
+
+            let frame = app.render_frame().unwrap();
+            assert_eq!(bytes_contain(&frame, b"\x1b[K"), clear_tail, "{source}");
+        }
     }
 
     #[test]
